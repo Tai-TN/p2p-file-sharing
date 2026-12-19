@@ -113,6 +113,50 @@ class TestPeerConnection(unittest.TestCase):
         self.assertTrue(connection.bitfield[1])
         self.assertEqual(have_events, [("remote_01", 1)])
 
+    @patch("peer.connection.recv_msg")
+    @patch("peer.connection.send_msg", return_value=True)
+    def test_send_request_and_receive_piece_or_control_skips_non_response_frames(
+        self, send_message, receive_message
+    ):
+        """Kiểm tra send_request gửi REQUEST(5) và receive_piece_or_control bỏ qua frame trung gian."""
+        connection = PeerConnection("local", "remote", "hash", "127.0.0.1", 7001)
+        fake_socket = FakeSocket([])
+        connection.socket = fake_socket
+        connection.bitfield = [False] * 6
+
+        self.assertTrue(connection.send_request(5))
+        send_message.assert_called_once_with(
+            fake_socket,
+            {"type": MessageType.REQUEST.value, "piece_index": 5},
+        )
+
+        # Trộn KEEP_ALIVE/HAVE/UNCHOKE trước PIECE, CHOKE và ERROR.
+        receive_message.side_effect = [
+            {"type": MessageType.KEEP_ALIVE.value},
+            {"type": MessageType.HAVE.value, "piece_index": 2},
+            {"type": MessageType.UNCHOKE.value},
+            {"type": MessageType.PIECE.value, "piece_index": 5, "data": b"abc"},
+            {"type": MessageType.KEEP_ALIVE.value},
+            {"type": MessageType.CHOKE.value},
+            {"type": MessageType.HAVE.value, "piece_index": 3},
+            {"type": MessageType.ERROR.value, "piece_index": 4},
+        ]
+
+        piece_msg = connection.receive_piece_or_control()
+        self.assertEqual(piece_msg["type"], MessageType.PIECE.value)
+        self.assertEqual(piece_msg["piece_index"], 5)
+        self.assertTrue(connection.bitfield[2])
+        self.assertFalse(connection.is_choked)
+
+        choke_msg = connection.receive_piece_or_control()
+        self.assertEqual(choke_msg["type"], MessageType.CHOKE.value)
+        self.assertTrue(connection.is_choked)
+
+        error_msg = connection.receive_piece_or_control()
+        self.assertEqual(error_msg["type"], MessageType.ERROR.value)
+        self.assertEqual(error_msg["piece_index"], 4)
+        self.assertTrue(connection.bitfield[3])
+
 
 if __name__ == "__main__":
     unittest.main()

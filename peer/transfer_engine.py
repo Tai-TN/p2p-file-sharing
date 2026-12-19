@@ -5,6 +5,7 @@ import socket
 import base64
 import binascii
 import threading
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Dict, List, Optional, Tuple, Any
 from storage.piece_manager import PieceManager
@@ -37,6 +38,7 @@ class TransferEngine:
     HEARTBEAT_INTERVAL = 20.0
     PUNCH_RETRY_INTERVAL = 30.0
     DIRECT_PROBE_TIMEOUT = 100.0
+    TCP_PIPELINE_DEPTH = 4
 
     def __init__(self, peer_id: str, tracker_host: str, tracker_port: int,
                  listen_port: int, piece_manager: PieceManager,
@@ -402,8 +404,10 @@ class TransferEngine:
 
     def _download_tcp_session(self, sock: socket.socket, peer_id: str, path: str) -> bool:
         """
-        Tải các mảnh còn thiếu qua một socket direct hoặc relay đã handshake.
+        Tải các mảnh còn thiếu qua socket direct hoặc relay bằng pipeline FIFO.
 
+        Duy trì tối đa ``TCP_PIPELINE_DEPTH`` yêu cầu đang bay, xử lý CHOKE theo
+        đúng thứ tự FIFO và luôn giải phóng mọi slot đã reserve trong ``finally``.
         Hỗ trợ đồng thời dữ liệu PIECE nhị phân mới và JSON Base64 cũ.
 
         Args:
@@ -418,63 +422,98 @@ class TransferEngine:
         self._auto_sock = sock
         connection = PeerConnection(self.peer_id, peer_id, self.info_hash, "", 0)
         selector = self._selectors[path]
+        pending: deque[Tuple[int, float]] = deque()
         try:
             connection.attach_handshaken_socket(sock)
             if len(connection.bitfield) > self.piece_manager.num_pieces:
                 return False
             connection.send_interested()
+            connection.set_timeout(15.0)
             print(f"[TransferEngine {self.peer_id}] Đường {path} tới {peer_id} sẵn sàng")
+
+            remaining: deque[int] = deque(
+                piece_index
+                for piece_index in self.piece_manager.missing_pieces()
+                if piece_index < len(connection.bitfield) and connection.bitfield[piece_index]
+            )
+            target_depth = self.TCP_PIPELINE_DEPTH
             choke_deadline = time.monotonic() + 20.0
-            for piece_index in self.piece_manager.missing_pieces():
+
+            while self.is_running and (remaining or pending):
+                while self.is_running and remaining and len(pending) < target_depth:
+                    next_piece = remaining[0]
+                    chosen = selector.select_peer([(peer_id, {})], self._piece_size(next_piece))
+                    if chosen is None:
+                        break
+                    remaining.popleft()
+                    # Đưa vào pending ngay sau khi reserve để finally giải phóng nếu gửi lỗi.
+                    pending.append((next_piece, time.perf_counter()))
+                    if not connection.send_request(next_piece):
+                        return False
+
                 if not self.is_running:
                     return False
-                if piece_index >= len(connection.bitfield) or not connection.bitfield[piece_index]:
+
+                if not pending:
+                    # Không có request đang bay và selector đang cooldown (CHOKE/backoff).
+                    if time.monotonic() >= choke_deadline:
+                        return False
+                    time.sleep(0.1)
                     continue
-                while self.is_running:
-                    chosen = selector.select_peer([(peer_id, {})], self._piece_size(piece_index))
-                    if chosen is None:
-                        if time.monotonic() >= choke_deadline:
-                            return False
-                        time.sleep(0.1)
-                        continue
-                    try:
-                        connection.set_timeout(15.0)
-                        started = time.perf_counter()
-                        response = connection.request_piece(piece_index)
-                        elapsed = max(time.perf_counter() - started, 1e-6)
-                    except (OSError, EOFError, ValueError):
-                        selector.record_failure(peer_id)
-                        raise
-                    if response and response.get("type") == MessageType.CHOKE.value:
-                        selector.record_choke(peer_id)
-                        if time.monotonic() >= choke_deadline:
-                            return False
-                        continue
-                    if (not response or response.get("type") != MessageType.PIECE.value
-                            or response.get("piece_index") != piece_index):
-                        selector.record_failure(peer_id)
+
+                response = connection.receive_piece_or_control()
+                if not response:
+                    return False
+
+                resp_type = response.get("type")
+                expected_piece_idx, started = pending[0]
+                if resp_type == MessageType.CHOKE.value:
+                    pending.popleft()
+                    remaining.appendleft(expected_piece_idx)
+                    selector.record_choke(peer_id)
+                    # Hạ depth về 1 để không bơm thêm REQUEST khi peer đang choke.
+                    target_depth = 1
+                    if time.monotonic() >= choke_deadline:
                         return False
-                    data = self._extract_piece_bytes(response)
-                    if data is None:
-                        selector.record_failure(peer_id)
-                        return False
-                    if not self.piece_manager.write_piece(piece_index, data):
-                        selector.record_failure(peer_id)
-                        return False
-                    selector.record_success(peer_id, len(data), elapsed)
-                    self._record_rate(peer_id, len(data))
-                    if self.peer_node:
-                        self.peer_node.record_download(peer_id, len(data))
-                    break
-                print(f"[TransferEngine {self.peer_id}] Piece {piece_index} ✓ {path} "
+                    continue
+
+                # Tránh lỗi bool == int (True == 1) và từ chối phản hồi sai thứ tự FIFO.
+                resp_piece_idx = response.get("piece_index")
+                if (
+                    resp_type != MessageType.PIECE.value
+                    or not isinstance(resp_piece_idx, int)
+                    or isinstance(resp_piece_idx, bool)
+                    or resp_piece_idx != expected_piece_idx
+                ):
+                    return False
+
+                data = self._extract_piece_bytes(response)
+                if data is None:
+                    return False
+                if not self.piece_manager.write_piece(expected_piece_idx, data):
+                    return False
+
+                pending.popleft()
+                elapsed = max(time.perf_counter() - started, 1e-6)
+                selector.record_success(peer_id, len(data), elapsed)
+                target_depth = self.TCP_PIPELINE_DEPTH
+                self._record_rate(peer_id, len(data))
+                if self.peer_node:
+                    self.peer_node.record_download(peer_id, len(data))
+                print(f"[TransferEngine {self.peer_id}] Piece {expected_piece_idx} ✓ {path} "
                       f"({self.piece_manager.progress_percentage():.1f}%)")
                 if self.peer_node:
-                    self.peer_node.broadcast_have(piece_index)
+                    self.peer_node.broadcast_have(expected_piece_idx)
+
             return self.piece_manager.is_complete()
         except (OSError, EOFError, ValueError) as exc:
             print(f"[TransferEngine {self.peer_id}] Đường {path} lỗi: {exc}")
             return False
         finally:
+            # Giải phóng mọi slot còn sót để pending_requests không bao giờ rò rỉ.
+            while pending:
+                pending.popleft()
+                selector.record_failure(peer_id)
             if self._auto_sock is sock:
                 self._auto_sock = None
             connection.close()

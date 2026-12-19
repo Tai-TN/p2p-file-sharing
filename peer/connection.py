@@ -172,16 +172,33 @@ class PeerConnection:
                         pass
         return message
 
-    def request_piece(self, piece_index: int) -> Optional[Dict[str, Any]]:
-        """Gửi REQUEST và đọc đến khi nhận PIECE hoặc CHOKE."""
+    def send_request(self, piece_index: int) -> bool:
+        """
+        Gửi một thông điệp REQUEST tới peer từ xa mà không chờ phản hồi.
+
+        Args:
+            piece_index: Chỉ số mảnh cần yêu cầu.
+
+        Returns:
+            True nếu frame REQUEST được gửi thành công, False nếu chưa có socket hoặc gửi lỗi.
+        """
         if self.socket is None:
-            return None
+            return False
+        return self.send(create_request_msg(piece_index))
 
-        if not self.send(create_request_msg(piece_index)):
-            return None
+    def receive_piece_or_control(self) -> Optional[Dict[str, Any]]:
+        """
+        Đọc frame phản hồi kế tiếp của REQUEST (PIECE, ERROR hoặc CHOKE).
 
-        # HAVE/KEEP_ALIVE/UNCHOKE có thể đến trước PIECE nên phải bỏ qua
-        # các message trung gian, không được giả định frame tiếp theo là PIECE.
+        Bỏ qua các frame trung gian như KEEP_ALIVE, HAVE, UNCHOKE nhưng vẫn để
+        ``self.receive()`` cập nhật bitfield và trạng thái choking.
+
+        Args:
+            Không có.
+
+        Returns:
+            Dict thông điệp PIECE/ERROR/CHOKE, hoặc None nếu mất kết nối.
+        """
         while True:
             message = self.receive()
             if not message:
@@ -193,14 +210,42 @@ class PeerConnection:
                 MessageType.UNCHOKE.value,
             ):
                 continue
-            if message_type in (MessageType.PIECE.value, MessageType.ERROR.value):
-                # Câu trả lời của một REQUEST cũ còn sót trong socket: bỏ qua, đọc tiếp.
-                if message.get("piece_index") != piece_index:
-                    continue
+            if message_type in (
+                MessageType.PIECE.value,
+                MessageType.ERROR.value,
+                MessageType.CHOKE.value,
+            ):
                 return message
-            if message_type == MessageType.CHOKE.value:
+            # Tin lạ: bỏ qua để không làm lệch hàng đợi phản hồi kế tiếp.
+
+    def request_piece(self, piece_index: int) -> Optional[Dict[str, Any]]:
+        """
+        Gửi REQUEST và đọc đến khi nhận đúng PIECE/ERROR của mảnh đó hoặc CHOKE.
+
+        Args:
+            piece_index: Chỉ số mảnh cần yêu cầu.
+
+        Returns:
+            Dict thông điệp PIECE/ERROR khớp ``piece_index``, CHOKE, hoặc None nếu lỗi.
+        """
+        if not self.send_request(piece_index):
+            return None
+
+        while True:
+            message = self.receive_piece_or_control()
+            if not message:
+                return None
+            if message.get("type") == MessageType.CHOKE.value:
                 return message
-            # Tin lạ: bỏ qua, không giữ lại để không làm lệch REQUEST sau.
+            # Câu trả lời của một REQUEST cũ còn sót trong socket: bỏ qua, đọc tiếp.
+            resp_idx = message.get("piece_index")
+            if (
+                not isinstance(resp_idx, int)
+                or isinstance(resp_idx, bool)
+                or resp_idx != piece_index
+            ):
+                continue
+            return message
 
     def set_timeout(self, timeout: float) -> None:
         """Đặt timeout đọc/ghi cho socket hiện tại."""

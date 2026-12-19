@@ -4,6 +4,7 @@ import hashlib
 import os
 import socket
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -13,7 +14,15 @@ from peer.client import P2PClient
 from peer.transfer_engine import TransferEngine
 from nat.stun_client import NATInfo, NATType
 from protocol.auth import connect_tracker
-from protocol.messages import MessageType, recv_msg, send_msg
+from protocol.messages import (
+    MessageType,
+    create_bitfield_msg,
+    create_choke_msg,
+    create_piece_msg,
+    recv_msg,
+    send_msg,
+)
+from storage.piece_manager import PieceManager
 from tracker.tracker_server import TrackerServer
 
 
@@ -229,6 +238,150 @@ class RelayTests(unittest.TestCase):
             finally:
                 leecher.stop()
                 seeder.stop()
+
+    @staticmethod
+    def _build_piece_manager(temp_dir, data, piece_length=4096):
+        """
+        Tạo PieceManager đích rỗng từ dữ liệu mẫu với piece_length nhỏ để test pipeline.
+
+        Args:
+            temp_dir: Thư mục tạm chứa file tải về.
+            data: Toàn bộ nội dung file gốc.
+            piece_length: Kích thước mỗi mảnh theo byte.
+
+        Returns:
+            Bộ (PieceManager, danh sách mảnh bytes gốc).
+        """
+        pieces = [data[i:i + piece_length] for i in range(0, len(data), piece_length)]
+        metainfo = {
+            "info_hash": hashlib.sha256(data).hexdigest(),
+            "info": {
+                "name": "pipeline.bin",
+                "file_size": len(data),
+                "piece_length": piece_length,
+                "pieces": [hashlib.sha256(piece).hexdigest() for piece in pieces],
+            },
+        }
+        target_path = os.path.join(temp_dir, "pipeline.bin")
+        return PieceManager(target_path, metainfo), pieces
+
+    def _run_pipeline_server(self, pieces, *, choke_first_batch=0):
+        """
+        Chạy server TCP giả lập chờ đủ ít nhất 2 REQUEST liên tiếp trước khi phản hồi.
+
+        Args:
+            pieces: Danh sách bytes từng mảnh.
+            choke_first_batch: Số REQUEST đầu tiên trong batch pipeline bị trả CHOKE.
+
+        Returns:
+            Bộ (port, server_thread, state_dict).
+        """
+        server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server_sock.bind(("127.0.0.1", 0))
+        server_sock.listen(1)
+        port = server_sock.getsockname()[1]
+        state = {"first_batch": [], "error": None}
+
+        def serve():
+            try:
+                server_sock.settimeout(3.0)
+                conn, _ = server_sock.accept()
+                with conn:
+                    conn.settimeout(2.0)
+                    handshake = recv_msg(conn)
+                    send_msg(conn, {
+                        "type": MessageType.HANDSHAKE_RESPONSE.value,
+                        "info_hash": handshake["info_hash"],
+                        "peer_id": "fake-seeder",
+                    })
+                    send_msg(conn, create_bitfield_msg([True] * len(pieces)))
+
+                    # Gom tối thiểu 2 REQUEST trước khi trả bất kỳ PIECE/CHOKE nào để chứng minh pipeline.
+                    buffered = []
+                    while len(buffered) < 2:
+                        msg = recv_msg(conn)
+                        if msg.get("type") == MessageType.REQUEST.value:
+                            buffered.append(msg["piece_index"])
+                    state["first_batch"] = list(buffered)
+
+                    for pos, idx in enumerate(buffered):
+                        if pos < choke_first_batch:
+                            send_msg(conn, create_choke_msg())
+                        else:
+                            send_msg(conn, create_piece_msg(idx, pieces[idx]))
+
+                    while True:
+                        try:
+                            msg = recv_msg(conn)
+                        except (EOFError, OSError):
+                            break
+                        if msg.get("type") != MessageType.REQUEST.value:
+                            continue
+                        idx = msg["piece_index"]
+                        send_msg(conn, create_piece_msg(idx, pieces[idx]))
+            except Exception as exc:
+                state["error"] = exc
+            finally:
+                server_sock.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        return port, thread, state
+
+    def test_tcp_session_pipelines_multiple_requests_before_first_piece(self):
+        """Đảm bảo _download_tcp_session gửi >= 2 REQUEST trước PIECE đầu và giải phóng pending."""
+        data = os.urandom(6 * 4096)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pm, pieces = self._build_piece_manager(temp_dir, data, piece_length=4096)
+            engine = TransferEngine("leecher", "127.0.0.1", self.tracker.port, 0, pm)
+            engine.is_running = True
+            engine.peer_node = None
+            port, thread, state = self._run_pipeline_server(pieces)
+            try:
+                sock = engine._connect_and_handshake("127.0.0.1", port)
+                self.assertIsNotNone(sock)
+                ok = engine._download_tcp_session(sock, "fake-seeder", "DIRECT_TCP")
+                thread.join(timeout=3.0)
+                self.assertIsNone(state["error"])
+                self.assertGreaterEqual(len(state["first_batch"]), 2)
+                self.assertTrue(ok)
+                self.assertTrue(pm.is_complete())
+                with open(pm.target_file_path, "rb") as handle:
+                    self.assertEqual(hashlib.sha256(handle.read()).digest(),
+                                     hashlib.sha256(data).digest())
+                stats = engine._selectors["DIRECT_TCP"].get_peer_stats("fake-seeder")
+                self.assertEqual(stats.pending_requests, 0)
+            finally:
+                engine.stop()
+                pm.close()
+
+    def test_tcp_session_recovers_from_choke_mid_pipeline_and_releases_pending(self):
+        """Đảm bảo _download_tcp_session phục hồi khi bị CHOKE giữa pipeline và không rò rỉ pending."""
+        data = os.urandom(6 * 4096)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pm, pieces = self._build_piece_manager(temp_dir, data, piece_length=4096)
+            engine = TransferEngine("leecher", "127.0.0.1", self.tracker.port, 0, pm)
+            engine.is_running = True
+            engine.peer_node = None
+            port, thread, state = self._run_pipeline_server(pieces, choke_first_batch=1)
+            try:
+                sock = engine._connect_and_handshake("127.0.0.1", port)
+                self.assertIsNotNone(sock)
+                ok = engine._download_tcp_session(sock, "fake-seeder", "RELAY")
+                thread.join(timeout=3.0)
+                self.assertIsNone(state["error"])
+                self.assertGreaterEqual(len(state["first_batch"]), 2)
+                self.assertTrue(ok)
+                self.assertTrue(pm.is_complete())
+                with open(pm.target_file_path, "rb") as handle:
+                    self.assertEqual(hashlib.sha256(handle.read()).digest(),
+                                     hashlib.sha256(data).digest())
+                stats = engine._selectors["RELAY"].get_peer_stats("fake-seeder")
+                self.assertEqual(stats.pending_requests, 0)
+            finally:
+                engine.stop()
+                pm.close()
 
 
 if __name__ == "__main__":
