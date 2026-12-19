@@ -12,6 +12,7 @@ from protocol.messages import (
     create_handshake_msg,
     create_interested_msg,
     create_request_msg,
+    enable_tcp_nodelay,
     recv_msg,
     send_msg,
 )
@@ -47,7 +48,15 @@ class PeerConnection:
         self._send_lock = threading.Lock()
 
     def connect(self, timeout: float = 5.0) -> bool:
-        """Mở socket, thực hiện handshake và nhận bitfield ban đầu."""
+        """
+        Mở socket TCP tới peer từ xa, bật TCP_NODELAY, thực hiện handshake và nhận bitfield.
+
+        Args:
+            timeout: Thời gian chờ kết nối và handshake tính theo giây.
+
+        Returns:
+            True nếu kết nối và bắt tay thành công, False nếu có lỗi.
+        """
         if self.socket is not None:
             return True
 
@@ -55,6 +64,7 @@ class PeerConnection:
         try:
             sock.settimeout(timeout)
             sock.connect((self.ip, self.port))
+            enable_tcp_nodelay(sock)
 
             if not self.send(create_handshake_msg(self.info_hash, self.local_peer_id), sock):
                 raise ConnectionError("Không gửi được HANDSHAKE")
@@ -86,7 +96,19 @@ class PeerConnection:
         return list(value)
 
     def attach_handshaken_socket(self, sock: socket.socket) -> None:
-        """Dùng socket direct hoặc relay đã hoàn tất HANDSHAKE để nhận BITFIELD."""
+        """
+        Gắn socket direct hoặc relay đã hoàn tất HANDSHAKE, bật TCP_NODELAY và nhận BITFIELD.
+
+        Args:
+            sock: Socket đã bắt tay thành công với peer từ xa.
+
+        Returns:
+            None.
+
+        Raises:
+            ValueError: Nếu thông điệp kế tiếp không phải BITFIELD hợp lệ.
+        """
+        enable_tcp_nodelay(sock)
         bitfield_msg = recv_msg(sock)
         if bitfield_msg.get("type") != MessageType.BITFIELD.value:
             raise ValueError("Không nhận được BITFIELD")

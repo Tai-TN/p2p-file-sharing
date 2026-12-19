@@ -4,13 +4,30 @@ import socket
 from typing import Callable, Optional
 
 from protocol.auth import connect_tracker
-from protocol.messages import MessageType, recv_msg, send_msg
+from protocol.messages import MessageType, enable_tcp_nodelay, recv_msg, send_msg
 
 
 def _connect(host: str, port: int, message: dict, timeout: float,
              on_socket: Optional[Callable[[socket.socket], None]] = None) -> socket.socket:
+    """
+    Mở kết nối xác thực tới relay trên tracker và chờ phản hồi RELAY_READY.
+
+    Args:
+        host: Địa chỉ tracker/relay.
+        port: Cổng TCP của tracker/relay.
+        message: Thông điệp RELAY_OPEN hoặc RELAY_JOIN.
+        timeout: Thời gian chờ bắt tay relay (giây).
+        on_socket: Callback tùy chọn nhận socket ngay sau khi kết nối.
+
+    Returns:
+        Socket đã ghép relay sẵn sàng truyền dữ liệu peer.
+
+    Raises:
+        ConnectionError: Nếu không gửi được yêu cầu hoặc relay không sẵn sàng.
+    """
     sock = connect_tracker(host, port, timeout=timeout)
     try:
+        enable_tcp_nodelay(sock)
         if on_socket:
             on_socket(sock)
         sock.settimeout(timeout)

@@ -8,6 +8,7 @@ from protocol.messages import (
     MessageType,
     send_msg,
     recv_msg,
+    enable_tcp_nodelay,
     create_bitfield_msg,
     create_piece_msg,
     create_choke_msg,
@@ -178,10 +179,20 @@ class PeerNode:
     # ── Xử lý từng kết nối Peer ─────────────────────────────────────── #
 
     def serve_socket(self, conn: socket.socket, addr: Tuple[str, int]) -> None:
-        """Phục vụ cả direct TCP inbound và socket đã ghép qua relay."""
+        """
+        Phục vụ một kết nối peer mới (direct TCP inbound hoặc socket đã ghép qua relay).
+
+        Args:
+            conn: Socket đã kết nối tới peer từ xa.
+            addr: Bộ (ip, port) dùng để ghi nhận thống kê peer.
+
+        Returns:
+            None.
+        """
         if not self.is_running:
             conn.close()
             return
+        enable_tcp_nodelay(conn)
         thread = threading.Thread(target=self._handle_peer_connection,
                                   args=(conn, addr), daemon=True)
         with self._sock_lock:

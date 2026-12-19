@@ -10,7 +10,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Optional
 
-from protocol.messages import MessageType, send_msg
+from protocol.messages import MessageType, enable_tcp_nodelay, send_msg
 
 
 @dataclass
@@ -43,6 +43,16 @@ class RelayManager:
         send_msg(sock, {"type": MessageType.RELAY_ERROR.value, "reason": reason})
 
     def open(self, sock: socket.socket, msg: dict) -> None:
+        """
+        Mở phiên relay cho requester, mời target tham gia rồi chuyển tiếp byte hai chiều.
+
+        Args:
+            sock: Socket TCP của peer yêu cầu mở relay.
+            msg: Thông điệp RELAY_OPEN đã nhận từ requester.
+
+        Returns:
+            None.
+        """
         requester = msg.get("peer_id")
         target = msg.get("target_peer_id")
         info_hash = msg.get("info_hash")
@@ -87,6 +97,8 @@ class RelayManager:
             target_sock = session.target_sock
             if target_sock is None:
                 return
+            enable_tcp_nodelay(sock)
+            enable_tcp_nodelay(target_sock)
             ready = {"type": MessageType.RELAY_READY.value}
             if not send_msg(sock, ready) or not send_msg(target_sock, ready):
                 return

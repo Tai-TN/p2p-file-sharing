@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Tuple, Any
 from storage.piece_manager import PieceManager
 from protocol.messages import (
     MessageType,
+    enable_tcp_nodelay,
     send_msg,
     recv_msg,
     create_announce_msg,
@@ -336,13 +337,44 @@ class TransferEngine:
         if not self._download_udp_session(seeder_ids) and self.is_running:
             self.is_running = False
 
+    @staticmethod
+    def _extract_piece_bytes(resp: Dict[str, Any]) -> Optional[bytes]:
+        """
+        Trích xuất dữ liệu byte thô từ phản hồi PIECE (hỗ trợ cả nhị phân và Base64 cũ).
+
+        Args:
+            resp: Thông điệp PIECE nhận được từ peer.
+
+        Returns:
+            Dữ liệu ``bytes`` hợp lệ, hoặc ``None`` nếu kiểu dữ liệu hoặc Base64 không hợp lệ.
+        """
+        data = resp.get("data")
+        if isinstance(data, (bytes, bytearray)):
+            return bytes(data)
+        if isinstance(data, str):
+            try:
+                return base64.b64decode(data, validate=True)
+            except (ValueError, binascii.Error):
+                return None
+        return None
+
     def _connect_and_handshake(self, ip: str, port: int) -> Optional[socket.socket]:
-        """Thực hiện kết nối socket TCP và thực hiện Bắt tay (Handshake) với Peer khác."""
+        """
+        Mở socket TCP tới peer, bật TCP_NODELAY và thực hiện bắt tay HANDSHAKE.
+
+        Args:
+            ip: Địa chỉ IP của peer đích.
+            port: Cổng TCP lắng nghe của peer đích.
+
+        Returns:
+            Socket đã handshake thành công, hoặc ``None`` nếu thất bại.
+        """
         sock = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(5.0)
             sock.connect((ip, port))
+            enable_tcp_nodelay(sock)
 
             hs_msg = create_handshake_msg(self.info_hash, self.peer_id)
             if not send_msg(sock, hs_msg):
@@ -369,7 +401,19 @@ class TransferEngine:
                 and response.get("info_hash") == self.info_hash)
 
     def _download_tcp_session(self, sock: socket.socket, peer_id: str, path: str) -> bool:
-        """Tải các mảnh peer có qua một socket direct hoặc relay."""
+        """
+        Tải các mảnh còn thiếu qua một socket direct hoặc relay đã handshake.
+
+        Hỗ trợ đồng thời dữ liệu PIECE nhị phân mới và JSON Base64 cũ.
+
+        Args:
+            sock: Socket direct hoặc relay đã hoàn tất HANDSHAKE.
+            peer_id: Định danh của peer gửi.
+            path: Tên tuyến tải (ví dụ ``DIRECT_TCP`` hoặc ``RELAY``).
+
+        Returns:
+            True nếu file đã hoàn tất, False nếu phiên tải lỗi hoặc bị dừng.
+        """
         self.current_path = path
         self._auto_sock = sock
         connection = PeerConnection(self.peer_id, peer_id, self.info_hash, "", 0)
@@ -407,13 +451,11 @@ class TransferEngine:
                             return False
                         continue
                     if (not response or response.get("type") != MessageType.PIECE.value
-                            or response.get("piece_index") != piece_index
-                            or not isinstance(response.get("data"), str)):
+                            or response.get("piece_index") != piece_index):
                         selector.record_failure(peer_id)
                         return False
-                    try:
-                        data = base64.b64decode(response["data"], validate=True)
-                    except (ValueError, binascii.Error):
+                    data = self._extract_piece_bytes(response)
+                    if data is None:
                         selector.record_failure(peer_id)
                         return False
                     if not self.piece_manager.write_piece(piece_index, data):
@@ -718,13 +760,20 @@ class TransferEngine:
 
     def _download_piece(self, piece_index: int, my_conns: Dict[str, PeerConnection]) -> bool:
         """
-        Tải một piece bằng connection riêng của worker.
+        Tải một mảnh bằng connection riêng của worker (hỗ trợ PIECE nhị phân và Base64 cũ).
 
         ``my_conns`` có dạng ``{peer_id: PeerConnection}`` và không được
         dùng chung giữa các worker; slot choking vẫn được tính theo peer_id.
 
         Mỗi request đã reserve trong PeerSelector được kết thúc ĐÚNG MỘT lần
         bằng record_success / record_choke / record_failure (qua _fail).
+
+        Args:
+            piece_index: Chỉ số mảnh cần tải.
+            my_conns: Bản đồ connection thuộc riêng worker hiện tại.
+
+        Returns:
+            True nếu tải, xác minh SHA-256 và ghi mảnh thành công; ngược lại False.
         """
         with self.lock:
             available_peers = [
@@ -801,13 +850,9 @@ class TransferEngine:
             # Luồng tin bị lệch → bỏ connection này
             return self._fail(p_id, my_conns, drop_conn=True, bad_data=True)
 
-        # ── Giai đoạn 4: Kiểm tra dữ liệu Base64 ─────────────────────────
-        raw_b64 = resp.get("data")
-        if not isinstance(raw_b64, str):
-            return self._fail(p_id, my_conns, bad_data=True)
-        try:
-            piece_data = base64.b64decode(raw_b64, validate=True)
-        except ValueError:
+        # ── Giai đoạn 4: Trích xuất dữ liệu mảnh (nhị phân hoặc Base64 cũ) ──
+        piece_data = self._extract_piece_bytes(resp)
+        if piece_data is None:
             return self._fail(p_id, my_conns, bad_data=True)
 
         # ── Giai đoạn 5: Ghi mảnh (kèm kiểm tra SHA-256) ─────────────────
