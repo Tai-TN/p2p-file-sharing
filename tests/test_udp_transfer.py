@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import os
 import queue
 import tempfile
@@ -10,7 +11,8 @@ import socket
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-from nat.udp_transfer import UDPTransfer, HEADER, MAGIC, DATA, ACK
+import nat.udp_transfer as udp_transfer
+from nat.udp_transfer import UDPTransfer, HEADER, MAGIC, DATA, ACK, CHUNK_SIZE
 from nat.stun_client import NATInfo, NATType, STUNClient
 from nat.hole_punch import UDPHolePuncher, ACK_PREFIX
 from peer.client import P2PClient
@@ -26,18 +28,47 @@ class FakeSocket:
         self.remote = None
         self.drop_once = True
         self.drop_ack_once = False
+        self.completion_cum_ack = None
+        self.drop_data_seqs = set()
+        self.drop_sack_indices = set()
+        self.data_sent = 0
+        self.sack_sent = 0
+        self._sack_seen = 0
+        self._dropped_completion = 0
 
     def sendto(self, data, address):
         if address != self.remote.address:
             raise OSError("unexpected destination")
         if len(data) >= HEADER.size:
             magic, kind, _, _, seq = HEADER.unpack_from(data)
-            if magic == MAGIC and kind == DATA and seq == 3 and self.drop_once:
-                self.drop_once = False
-                return len(data)
-            if magic == MAGIC and kind == ACK and seq == 3 and self.drop_ack_once:
+            sack_kind = getattr(udp_transfer, "SACK", None)
+            if magic == MAGIC and kind == DATA:
+                self.data_sent += 1
+                if seq == 3 and self.drop_once:
+                    self.drop_once = False
+                    return len(data)
+                if seq in self.drop_data_seqs:
+                    self.drop_data_seqs.remove(seq)
+                    return len(data)
+            elif magic == MAGIC and kind == ACK and seq == 3 and self.drop_ack_once:
                 self.drop_ack_once = False
                 return len(data)
+            elif sack_kind is not None and magic == MAGIC and kind == sack_kind:
+                self.sack_sent += 1
+                self._sack_seen += 1
+                if self._sack_seen in self.drop_sack_indices:
+                    self.drop_sack_indices.remove(self._sack_seen)
+                    return len(data)
+                unpack = getattr(udp_transfer, "_unpack_sack", None)
+                parsed = unpack(data[HEADER.size:]) if unpack else None
+                if (self.drop_ack_once and parsed is not None
+                        and self.completion_cum_ack is not None
+                        and parsed[0] == self.completion_cum_ack):
+                    # Rớt cả cặp SACK hoàn tất để buộc sender gửi lại DATA vào _completed.
+                    self._dropped_completion += 1
+                    if self._dropped_completion >= 2:
+                        self.drop_ack_once = False
+                    return len(data)
         self.remote.manager.on_data_packet(data, self.address)
         return len(data)
 
@@ -166,6 +197,7 @@ class TestUDPTransfer(unittest.TestCase):
             a._shared_socket.remote = b._shared_socket
             b._shared_socket.remote = a._shared_socket
             b._shared_socket.drop_ack_once = True
+            b._shared_socket.completion_cum_ack = math.ceil(len(data) / CHUNK_SIZE)
             upload = UDPTransfer(a, lambda key: seeder_pm if key == info_hash else None)
             download = UDPTransfer(b, lambda _: None)
             stats = []
@@ -246,6 +278,86 @@ class TestUDPTransfer(unittest.TestCase):
                     transfer._handle_request(index.to_bytes(8, "big"), 0,
                                              b"a" * 32, manager.remote_address)
             self.assertEqual(len(transfer._uploads), 4)
+        finally:
+            transfer.close()
+
+    def test_sack_256bit_pack_and_unpack_covers_full_max_window(self):
+        self.assertEqual(udp_transfer.CHUNK_SIZE, 1200)
+        self.assertEqual(udp_transfer.WINDOW, 64)
+        self.assertEqual(udp_transfer.MAX_WINDOW, 256)
+        received = set(range(10)) | {150, 266}
+        payload = udp_transfer._pack_sack(10, received)
+        self.assertEqual(len(payload), 36)
+        cum_ack, words = udp_transfer._unpack_sack(payload)
+        self.assertEqual(cum_ack, 10)
+        sacked = {cum_ack + 1 + k for k in range(256) if (words[k >> 6] >> (k & 63)) & 1}
+        self.assertEqual(sacked, {150, 266})
+        self.assertIsNone(udp_transfer._unpack_sack(b"short"))
+
+    def test_udp_fast_retransmit_and_sack_recover_under_heavy_loss(self):
+        data = os.urandom(200 * 1024)
+        info_hash = "99" * 32
+        meta = {"info_hash": info_hash, "info": {
+            "name": "heavy_loss.bin", "file_size": len(data),
+            "piece_length": len(data), "pieces": [hashlib.sha256(data).hexdigest()],
+        }}
+        with tempfile.TemporaryDirectory() as folder:
+            source = os.path.join(folder, "source.bin")
+            with open(source, "wb") as handle:
+                handle.write(data)
+            seeder_pm = PieceManager(source, meta)
+            seeder_pm.verify_all_pieces()
+            a = FakeManager(("127.0.0.1", 11031), ("127.0.0.1", 11032))
+            b = FakeManager(("127.0.0.1", 11032), ("127.0.0.1", 11031))
+            a._shared_socket.remote = b._shared_socket
+            b._shared_socket.remote = a._shared_socket
+            a._shared_socket.drop_once = False
+            a._shared_socket.drop_data_seqs = {5, 25, 45, 65, 85, 105, 125, 145}
+            b._shared_socket.drop_sack_indices = {2, 5}
+            upload = UDPTransfer(a, lambda key: seeder_pm if key == info_hash else None)
+            download = UDPTransfer(b, lambda _: None)
+            try:
+                started = time.monotonic()
+                received = download.request_piece("seeder", info_hash, 0, len(data), timeout=5)
+                elapsed = time.monotonic() - started
+                self.assertIsNotNone(received)
+                self.assertEqual(hashlib.sha256(received).digest(),
+                                 hashlib.sha256(data).digest())
+                self.assertLess(elapsed, 2.0)
+                self.assertFalse(a._shared_socket.drop_data_seqs)
+                self.assertFalse(b._shared_socket.drop_sack_indices)
+                self.assertGreater(b._shared_socket.sack_sent, 0)
+                self.assertLess(b._shared_socket.sack_sent * 3, a._shared_socket.data_sent)
+                deadline = time.monotonic() + 2
+                while upload._uploads and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertFalse(upload._uploads)
+            finally:
+                upload.close()
+                download.close()
+
+    def test_upload_limit_is_per_peer_up_to_total_cap(self):
+        class AvailablePiece:
+            num_pieces = 1
+
+            def has_piece(self, _index):
+                return True
+
+        peer_a = ("127.0.0.1", 11042)
+        peer_b = ("127.0.0.1", 11043)
+        manager = FakeManager(("127.0.0.1", 11041), peer_a)
+        manager.has_endpoint = lambda addr: addr in (peer_a, peer_b)
+        transfer = UDPTransfer(manager, lambda _hash: AvailablePiece())
+        try:
+            with patch("nat.udp_transfer.threading.Thread"):
+                for index in range(5):
+                    transfer._handle_request(index.to_bytes(8, "big"), 0,
+                                             b"a" * 32, peer_a)
+                self.assertEqual(len(transfer._uploads), 4)
+                for index in range(5, 10):
+                    transfer._handle_request(index.to_bytes(8, "big"), 0,
+                                             b"a" * 32, peer_b)
+                self.assertEqual(len(transfer._uploads), 8)
         finally:
             transfer.close()
 

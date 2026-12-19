@@ -15,7 +15,7 @@ from peer.transfer_engine import TransferEngine
 from nat.stun_client import STUNClient, NATInfo, NATType
 from nat.signaling import TrackerSignalChannel
 from nat.hole_punch import HolePunchManager
-from nat.udp_transfer import MAX_WINDOW, MIN_WINDOW, UDPTransfer
+from nat.udp_transfer import MAX_WINDOW, MIN_WINDOW, UDPTransfer, WINDOW
 from nat.relay import join_relay
 
 
@@ -67,11 +67,31 @@ class P2PClient:
     def __init__(self, peer_id: Optional[str] = None, listen_port: int = 6881,
                  tracker_host: str = "127.0.0.1", tracker_port: int = 8000,
                  advertise_ip: Optional[str] = None, transport: str = "auto",
-                 udp_parallel: int = 4, udp_window: int = 48,
+                 udp_parallel: int = 4, udp_window: int = WINDOW,
                  regular_slots: int = 2, optimistic_slots: int = 1,
                  choking_interval: float = 20.0,
                  measurement_window: float = 30.0,
                  max_workers: int = 4):
+        """Khởi tạo cấu hình và các thành phần cốt lõi của P2PClient.
+
+        Args:
+            peer_id: Định danh peer (tự sinh nếu để trống).
+            listen_port: Cổng TCP/UDP lắng nghe cục bộ.
+            tracker_host: Địa chỉ Tracker.
+            tracker_port: Cổng Tracker.
+            advertise_ip: IPv4 công bố trực tiếp cho peer khác khi không dùng STUN.
+            transport: Chế độ truyền (``auto``, ``tcp`` hoặc ``udp``).
+            udp_parallel: Số mảnh UDP tải đồng thời (1–4).
+            udp_window: Giới hạn cửa sổ gói UDP mỗi mảnh (``MIN_WINDOW..MAX_WINDOW``).
+            regular_slots: Số slot unchoke thường xuyên.
+            optimistic_slots: Số slot unchoke lạc quan.
+            choking_interval: Chu kỳ cập nhật unchoke (giây).
+            measurement_window: Cửa sổ đo tốc độ peer (giây).
+            max_workers: Số luồng tải song song tối đa ở chế độ TCP.
+
+        Returns:
+            None.
+        """
         if transport not in ("auto", "tcp", "udp"):
             raise ValueError("transport phải là auto, tcp hoặc udp")
         if not isinstance(udp_parallel, int) or not 1 <= udp_parallel <= 4:
@@ -148,6 +168,12 @@ class P2PClient:
         try:
             stun = STUNClient(local_port=self.listen_port, timeout=3.0)
             udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            # Nâng bộ đệm UDP lên 4 MiB để hạn chế rớt gói khi cửa sổ gửi lớn.
+            for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+                try:
+                    udp_sock.setsockopt(socket.SOL_SOCKET, opt, 4 * 1024 * 1024)
+                except OSError:
+                    pass
             udp_sock.bind(("0.0.0.0", self.listen_port))
             self.nat_info = stun.get_public_endpoint(udp_sock)
             if self.nat_info:

@@ -206,6 +206,22 @@ class TestHolePunch(unittest.TestCase):
         self.assertEqual(len(tcp_callback_called), 1)
         self.assertEqual(tcp_callback_called[0], ("127.0.0.1", 6881, "target_peer"))
 
+    def test_handle_punch_signal_does_not_hold_socket_lock(self):
+        """handle_punch_signal không được giữ _socket_lock trong lúc punch() đang chạy."""
+        mgr = HolePunchManager(my_peer_id="peer_lock", local_port=_free_udp_port())
+        lock_free = {}
+
+        def fake_punch(**_kwargs):
+            acquired = mgr._socket_lock.acquire(blocking=False)
+            lock_free["acquired"] = acquired
+            if acquired:
+                mgr._socket_lock.release()
+            return False, None
+
+        with patch.object(mgr.puncher, "punch", side_effect=fake_punch):
+            mgr.handle_punch_signal({"peer_id": "remote", "ip": "127.0.0.1", "udp_port": 9999})
+        self.assertTrue(lock_free.get("acquired"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

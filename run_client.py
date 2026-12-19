@@ -18,6 +18,7 @@ if sys.platform == "win32":
         sys.stderr.reconfigure(encoding="utf-8")
     except Exception:
         pass
+from nat.udp_transfer import MAX_WINDOW, MIN_WINDOW, WINDOW
 from peer.client import P2PClient
 
 # ── Cấu hình ──
@@ -37,6 +38,14 @@ def ipv4_address(value: str) -> str:
 
 
 def parse_args(argv=None):
+    """Phân tích và kiểm tra hợp lệ các tham số dòng lệnh của P2P client.
+
+    Args:
+        argv: Danh sách tham số dòng lệnh tùy chọn (mặc định đọc từ ``sys.argv``).
+
+    Returns:
+        ``argparse.Namespace`` chứa cấu hình khởi chạy client.
+    """
     parser = argparse.ArgumentParser(description="P2P client chia sẻ file")
     parser.add_argument("listen_port", nargs="?", type=int, default=6881)
     parser.add_argument("tracker_host", nargs="?", default="32.236.238.77",
@@ -56,15 +65,15 @@ def parse_args(argv=None):
                         help="auto: TCP/UDP trực tiếp rồi relay; tcp/udp: chỉ thử đường trực tiếp")
     parser.add_argument("--udp-parallel", type=int, default=4,
                         help="Số mảnh UDP tải đồng thời (1–4, mặc định: 4)")
-    parser.add_argument("--udp-window", type=int, default=48,
-                        help="Số gói UDP chờ ACK mỗi mảnh (16–128, mặc định: 48)")
+    parser.add_argument("--udp-window", type=int, default=WINDOW,
+                        help=f"Số gói UDP chờ ACK mỗi mảnh ({MIN_WINDOW}–{MAX_WINDOW}, mặc định: {WINDOW})")
     args = parser.parse_args(argv)
     if not 1 <= args.listen_port <= 65535:
         parser.error("listen_port phải nằm trong khoảng 1–65535")
     if not 1 <= args.udp_parallel <= 4:
         parser.error("--udp-parallel phải trong khoảng 1–4")
-    if not 16 <= args.udp_window <= 128:
-        parser.error("--udp-window phải trong khoảng 16–128")
+    if not MIN_WINDOW <= args.udp_window <= MAX_WINDOW:
+        parser.error(f"--udp-window phải trong khoảng {MIN_WINDOW}–{MAX_WINDOW}")
 
     # Hỗ trợ truyền tracker dạng host:port (tiện khi dùng ngrok TCP)
     tracker_port = TRACKER_PORT
