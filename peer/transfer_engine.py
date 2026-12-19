@@ -4,6 +4,7 @@ import time
 import socket
 import base64
 import binascii
+import ipaddress
 import threading
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -36,9 +37,16 @@ class TransferEngine:
     và điều phối các Worker Thread để tải song song các mảnh (Pieces) còn thiếu.
     """
     HEARTBEAT_INTERVAL = 20.0
-    PUNCH_RETRY_INTERVAL = 30.0
-    DIRECT_PROBE_TIMEOUT = 100.0
+    PUNCH_RETRY_INTERVAL = 6.0
+    DIRECT_PROBE_TIMEOUT = 20.0
+    DIRECT_TCP_PROBE_TIMEOUT = 2.0
     TCP_PIPELINE_DEPTH = 4
+    _PRIVATE_LAN_NETWORKS = (
+        ipaddress.IPv4Network("10.0.0.0/8"),
+        ipaddress.IPv4Network("172.16.0.0/12"),
+        ipaddress.IPv4Network("192.168.0.0/16"),
+        ipaddress.IPv4Network("169.254.0.0/16"),
+    )
 
     def __init__(self, peer_id: str, tracker_host: str, tracker_port: int,
                  listen_port: int, piece_manager: PieceManager,
@@ -360,13 +368,53 @@ class TransferEngine:
                 return None
         return None
 
-    def _connect_and_handshake(self, ip: str, port: int) -> Optional[socket.socket]:
+    def _should_try_direct_tcp(self, peer: Dict) -> bool:
+        """
+        Kiểm tra có nên thử kết nối TCP trực tiếp tới ``peer`` hay không.
+
+        Chỉ bỏ qua khi IP peer là địa chỉ LAN riêng (RFC 1918 / link-local) và
+        cả hai peer đều có public IP từ STUN nhưng khác nhau. Loopback, cùng LAN,
+        IP public và trường hợp thiếu public IP vẫn trả ``True``.
+
+        Args:
+            peer: Thông tin peer từ tracker (chứa ``ip`` và tùy chọn ``public_ip``).
+
+        Returns:
+            ``True`` nếu nên thử kết nối TCP trực tiếp, ``False`` nếu cần bỏ qua.
+        """
+        ip = peer.get("ip", "")
+        if not isinstance(ip, str):
+            return False
+        try:
+            addr = ipaddress.IPv4Address(ip)
+        except ValueError:
+            return False
+
+        # Dùng dải LAN/link-local để tránh nhận nhầm dải tài liệu RFC 5737 (vd 203.0.113.9) là LAN.
+        is_private_lan = (
+            not addr.is_loopback
+            and any(addr in network for network in self._PRIVATE_LAN_NETWORKS)
+        )
+        my_public_ip = self.nat_info.public_ip if self.nat_info else ""
+        peer_public_ip = peer.get("public_ip", "")
+        if (
+            is_private_lan
+            and isinstance(peer_public_ip, str)
+            and my_public_ip
+            and peer_public_ip
+            and my_public_ip != peer_public_ip
+        ):
+            return False
+        return True
+
+    def _connect_and_handshake(self, ip: str, port: int, timeout: float = 5.0) -> Optional[socket.socket]:
         """
         Mở socket TCP tới peer, bật TCP_NODELAY và thực hiện bắt tay HANDSHAKE.
 
         Args:
             ip: Địa chỉ IP của peer đích.
             port: Cổng TCP lắng nghe của peer đích.
+            timeout: Thời gian chờ kết nối và bắt tay theo giây.
 
         Returns:
             Socket đã handshake thành công, hoặc ``None`` nếu thất bại.
@@ -374,7 +422,7 @@ class TransferEngine:
         sock = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(5.0)
+            sock.settimeout(timeout)
             sock.connect((ip, port))
             enable_tcp_nodelay(sock)
 
@@ -532,8 +580,24 @@ class TransferEngine:
             sock.close()
 
     def _find_udp_peer(self, peers: List[Dict]) -> Optional[str]:
+        """
+        Tìm một seeder có thể kết nối trực tiếp qua UDP (STUN + hole punching).
+
+        Bỏ qua ngay khi phát hiện NAT đối xứng (``NATType.SYMMETRIC``) để chuyển
+        thẳng sang relay mà không chờ hết ``DIRECT_PROBE_TIMEOUT``.
+
+        Args:
+            peers: Danh sách peer nhận được từ tracker.
+
+        Returns:
+            ``peer_id`` của seeder đã đục lỗ UDP thành công, hoặc ``None`` nếu không có.
+        """
         if not (self.nat_info and self.udp_transfer and self.signal_channel
                 and self.signal_channel.is_connected):
+            return None
+        if self.nat_info.nat_type == NATType.SYMMETRIC:
+            print(f"[TransferEngine {self.peer_id}] NAT đối xứng (SYMMETRIC); "
+                  "bỏ qua thử DIRECT_UDP, chuyển RELAY")
             return None
         candidates = [p for p in peers if p.get("left") == 0
                       and isinstance(p.get("udp_port"), int) and p["udp_port"] > 0]
@@ -559,7 +623,8 @@ class TransferEngine:
                     self.signal_channel.request_punch(peer_id)
             if not self.signal_channel.is_connected:
                 break
-            time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
+            # Poll 0.25s giúp bắt được endpoint ngay sau khi hole punch vừa xong.
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
         print(f"[TransferEngine {self.peer_id}] DIRECT_UDP không khả dụng sau "
               f"tối đa {self.DIRECT_PROBE_TIMEOUT:.0f} giây; chuyển RELAY")
         return None
@@ -666,7 +731,15 @@ class TransferEngine:
         return not failed and self.is_running and self.piece_manager.is_complete()
 
     def _auto_worker_loop(self) -> None:
-        """Thử direct TCP, direct UDP (100 giây), rồi relay theo từng kết nối."""
+        """
+        Tự động dò đường tải theo thứ tự ``DIRECT_TCP`` → ``DIRECT_UDP`` → ``RELAY``.
+
+        Args:
+            Không có.
+
+        Returns:
+            None.
+        """
         self._route_deadline = time.monotonic() + self.DIRECT_PROBE_TIMEOUT
         while self.is_running and not self.piece_manager.is_complete():
             peers = self._announce_to_tracker()
@@ -690,7 +763,11 @@ class TransferEngine:
             if not (isinstance(peer_id, str) and isinstance(ip, str)
                     and isinstance(port, int) and 1 <= port <= 65535):
                 continue
-            sock = self._connect_and_handshake(ip, port)
+            if not self._should_try_direct_tcp(peer):
+                print(f"[TransferEngine {self.peer_id}] Bỏ qua DIRECT_TCP tới {peer_id} "
+                      f"({ip}:{port}) vì khác mạng NAT")
+                continue
+            sock = self._connect_and_handshake(ip, port, timeout=self.DIRECT_TCP_PROBE_TIMEOUT)
             if sock and self._download_tcp_session(sock, peer_id, "DIRECT_TCP"):
                 return
 
@@ -1072,9 +1149,20 @@ class TransferEngine:
     
     def _load_progress(self) -> None:
         """
-        Khôi phục trạng thái tải, ưu tiên tốc độ: => có 3 trường hợp, có file progress, không có file progress
-        => Verify all piecce, mới khởi taoj => Mảng mặc định là False
+        Khôi phục tiến độ tải bằng cách xác minh dữ liệu thực trên đĩa.
+
+        Chỉ bỏ qua bước băm SHA-256 khi file đích vừa được tạo rỗng và chưa có
+        tệp ``.progress.json``; mọi trường hợp còn lại đều xác minh toàn bộ mảnh.
+
+        Args:
+            Không có.
+
+        Returns:
+            None.
         """
+        if self.piece_manager.is_new_file and not os.path.exists(self.progress_file):
+            print("[TransferEngine] File tải mới chưa có progress; bỏ qua kiểm tra SHA-256 file rỗng")
+            return
         self.piece_manager.verify_all_pieces()
         count = self.piece_manager.completed_pieces_count()
         print(f"[TransferEngine] Đã xác minh trên đĩa: {count}/{self.piece_manager.num_pieces} mảnh")

@@ -410,6 +410,76 @@ class RelayTests(unittest.TestCase):
                 engine.stop()
                 pm.close()
 
+    def test_auto_skips_private_tcp_for_different_public_ip_but_keeps_same_lan_and_loopback(self):
+        """Kiểm tra _should_try_direct_tcp chỉ bỏ qua LAN riêng khác public IP."""
+        data = b"route-check"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pm, _ = self._build_piece_manager(temp_dir, data, piece_length=len(data))
+            nat_info = NATInfo("203.0.113.1", 40000, "192.168.1.2", 6881, NATType.OPEN)
+            engine = TransferEngine("leecher", "127.0.0.1", self.tracker.port, 0, pm,
+                                    nat_info=nat_info)
+            try:
+                # Peer ở LAN khác (private IP + public IP khác nhau) -> bỏ qua direct TCP.
+                self.assertFalse(engine._should_try_direct_tcp({
+                    "ip": "192.168.1.9", "public_ip": "198.51.100.2",
+                }))
+                # Cùng LAN (cùng public IP) -> vẫn thử direct TCP.
+                self.assertTrue(engine._should_try_direct_tcp({
+                    "ip": "192.168.1.9", "public_ip": "203.0.113.1",
+                }))
+                # Loopback -> vẫn thử direct TCP.
+                self.assertTrue(engine._should_try_direct_tcp({
+                    "ip": "127.0.0.1", "public_ip": "198.51.100.2",
+                }))
+                # IP public (--advertise-ip) -> vẫn thử direct TCP dù public_ip khác.
+                self.assertTrue(engine._should_try_direct_tcp({
+                    "ip": "203.0.113.9", "public_ip": "198.51.100.2",
+                }))
+                # Thiếu public_ip -> không đủ bằng chứng để bỏ qua nên vẫn thử.
+                self.assertTrue(engine._should_try_direct_tcp({"ip": "192.168.1.9"}))
+                # IP không hợp lệ -> bỏ qua.
+                self.assertFalse(engine._should_try_direct_tcp({
+                    "ip": "not-an-ip", "public_ip": "198.51.100.2",
+                }))
+            finally:
+                pm.close()
+
+    def test_symmetric_nat_skips_udp_probe_and_uses_relay_immediately(self):
+        """Kiểm tra NAT đối xứng đặt NATType.SYMMETRIC và bỏ qua thử đục lỗ UDP."""
+        data = b"sym-nat"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pm, _ = self._build_piece_manager(temp_dir, data, piece_length=len(data))
+
+            def fake_stun(_client, udp_sock):
+                port = udp_sock.getsockname()[1]
+                return NATInfo("203.0.113.1", port, "192.168.1.2", port, NATType.UNKNOWN)
+
+            different_srflx = [
+                {"ip": "192.168.1.2", "port": 6881, "type": "host"},
+                {"ip": "203.0.113.1", "port": 40001, "type": "srflx"},
+                {"ip": "203.0.113.1", "port": 40002, "type": "srflx"},
+            ]
+            client = P2PClient("sym-leecher", listen_port=0,
+                               tracker_host="127.0.0.1", tracker_port=self.tracker.port)
+            try:
+                with patch("peer.client.STUNClient.get_public_endpoint", autospec=True,
+                           side_effect=fake_stun), \
+                     patch("peer.client.STUNClient.gather_candidates",
+                           return_value=different_srflx):
+                    client.start()
+                self.assertEqual(client.nat_info.nat_type, NATType.SYMMETRIC)
+
+                engine = client._new_engine(pm)
+                engine.is_running = True
+                peers = [{"peer_id": "seeder", "left": 0, "udp_port": 45000}]
+                with patch.object(client._signal_channel, "request_punch") as punch:
+                    found = engine._find_udp_peer(peers)
+                self.assertIsNone(found)
+                punch.assert_not_called()
+            finally:
+                client.stop()
+                pm.close()
+
 
 if __name__ == "__main__":
     unittest.main()

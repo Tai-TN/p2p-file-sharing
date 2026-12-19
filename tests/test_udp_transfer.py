@@ -379,6 +379,90 @@ class TestUDPTransfer(unittest.TestCase):
             {"ip": "not-ip", "port": 1}, {"ip": "1.2.3.4", "port": 70000}
         ]), [])
 
+    def test_share_new_file_hashes_only_once(self):
+        """Tạo mới .meta.json không gọi verify_all_pieces lần 2; dùng lại thì vẫn verify."""
+        data = os.urandom(32 * 1024)
+        with tempfile.TemporaryDirectory() as folder:
+            source = os.path.join(folder, "source.bin")
+            meta_path = os.path.join(folder, "source.bin.meta.json")
+            with open(source, "wb") as handle:
+                handle.write(data)
+
+            tracker = TrackerServer("127.0.0.1", 0)
+            tracker.start()
+            client_new = P2PClient("seeder-new", 0, "127.0.0.1", tracker.port, transport="tcp")
+            client_reuse = P2PClient("seeder-reuse", 0, "127.0.0.1", tracker.port, transport="tcp")
+            stages = []
+            try:
+                with patch.object(STUNClient, "get_public_endpoint", return_value=None):
+                    client_new.start()
+                    client_reuse.start()
+                with patch.object(PieceManager, "verify_all_pieces",
+                                  autospec=True, wraps=PieceManager.verify_all_pieces) as verify:
+                    info_hash = client_new.share_file(
+                        source, meta_path,
+                        progress_cb=lambda stage, done, total: stages.append((stage, done, total)),
+                    )
+                    self.assertEqual(verify.call_count, 0)
+                pm_new = client_new._tasks[info_hash]["pm"]
+                self.assertTrue(pm_new.is_complete())
+                self.assertIn(("verify", pm_new.num_pieces, pm_new.num_pieces), stages)
+
+                # Chia sẻ lại với .meta.json có sẵn phải kiểm tra SHA-256 trên đĩa.
+                with patch.object(PieceManager, "verify_all_pieces",
+                                  autospec=True, wraps=PieceManager.verify_all_pieces) as verify:
+                    reuse_hash = client_reuse.share_file(source, meta_path)
+                    self.assertEqual(verify.call_count, 1)
+                self.assertTrue(client_reuse._tasks[reuse_hash]["pm"].is_complete())
+            finally:
+                client_reuse.stop()
+                client_new.stop()
+                tracker.stop()
+
+    def test_new_download_skips_zero_file_hashing_while_resume_still_verifies(self):
+        """Tải mới sạch bỏ qua verify_all_pieces; có .progress.json hoặc file cũ vẫn verify."""
+        data = b"verify-on-resume"
+        meta = {"info_hash": "ef" * 32, "info": {
+            "name": "sample.bin", "file_size": len(data),
+            "piece_length": len(data), "pieces": [hashlib.sha256(data).hexdigest()],
+        }}
+        with tempfile.TemporaryDirectory() as folder:
+            # Trường hợp 1: file mới tinh, không có .progress.json -> bỏ qua verify.
+            clean_target = os.path.join(folder, "clean.bin")
+            clean_pm = PieceManager(clean_target, meta)
+            clean_engine = TransferEngine("leecher", "127.0.0.1", 8000, 6882, clean_pm)
+            with patch.object(clean_pm, "verify_all_pieces",
+                              wraps=clean_pm.verify_all_pieces) as verify:
+                clean_engine._load_progress()
+                self.assertEqual(verify.call_count, 0)
+            clean_pm.close()
+
+            # Trường hợp 2: file mới nhưng có .progress.json -> bắt buộc verify trên đĩa.
+            progress_target = os.path.join(folder, "with_progress.bin")
+            progress_pm = PieceManager(progress_target, meta)
+            progress_engine = TransferEngine("leecher", "127.0.0.1", 8000, 6882, progress_pm)
+            with open(progress_engine.progress_file, "w") as handle:
+                json.dump({"info_hash": meta["info_hash"], "bitfield": [True]}, handle)
+            with patch.object(progress_pm, "verify_all_pieces",
+                              wraps=progress_pm.verify_all_pieces) as verify:
+                progress_engine._load_progress()
+                self.assertEqual(verify.call_count, 1)
+            self.assertFalse(progress_pm.has_piece(0))
+            progress_pm.close()
+
+            # Trường hợp 3: file đã tồn tại sẵn trên đĩa -> bắt buộc verify trên đĩa.
+            existing_target = os.path.join(folder, "existing.bin")
+            with open(existing_target, "wb") as handle:
+                handle.write(data)
+            existing_pm = PieceManager(existing_target, meta)
+            existing_engine = TransferEngine("leecher", "127.0.0.1", 8000, 6882, existing_pm)
+            with patch.object(existing_pm, "verify_all_pieces",
+                              wraps=existing_pm.verify_all_pieces) as verify:
+                existing_engine._load_progress()
+                self.assertEqual(verify.call_count, 1)
+            self.assertTrue(existing_pm.has_piece(0))
+            existing_pm.close()
+
 
 if __name__ == "__main__":
     unittest.main()
