@@ -265,13 +265,14 @@ class RelayTests(unittest.TestCase):
         target_path = os.path.join(temp_dir, "pipeline.bin")
         return PieceManager(target_path, metainfo), pieces
 
-    def _run_pipeline_server(self, pieces, *, choke_first_batch=0):
+    def _run_pipeline_server(self, pieces, *, choke_first_batch=0, disconnect_after_batch=False):
         """
         Chạy server TCP giả lập chờ đủ ít nhất 2 REQUEST liên tiếp trước khi phản hồi.
 
         Args:
             pieces: Danh sách bytes từng mảnh.
             choke_first_batch: Số REQUEST đầu tiên trong batch pipeline bị trả CHOKE.
+            disconnect_after_batch: True để đóng socket ngay sau khi nhận batch đầu.
 
         Returns:
             Bộ (port, server_thread, state_dict).
@@ -304,6 +305,8 @@ class RelayTests(unittest.TestCase):
                         if msg.get("type") == MessageType.REQUEST.value:
                             buffered.append(msg["piece_index"])
                     state["first_batch"] = list(buffered)
+                    if disconnect_after_batch:
+                        return
 
                     for pos, idx in enumerate(buffered):
                         if pos < choke_first_batch:
@@ -379,6 +382,30 @@ class RelayTests(unittest.TestCase):
                                      hashlib.sha256(data).digest())
                 stats = engine._selectors["RELAY"].get_peer_stats("fake-seeder")
                 self.assertEqual(stats.pending_requests, 0)
+            finally:
+                engine.stop()
+                pm.close()
+
+    def test_tcp_session_mid_pipeline_disconnect_records_single_failure(self):
+        """Đảm bảo ngắt kết nối giữa pipeline chỉ ghi nhận 1 lần lỗi và release đủ pending."""
+        data = os.urandom(6 * 4096)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pm, pieces = self._build_piece_manager(temp_dir, data, piece_length=4096)
+            engine = TransferEngine("leecher", "127.0.0.1", self.tracker.port, 0, pm)
+            engine.is_running = True
+            engine.peer_node = None
+            port, thread, state = self._run_pipeline_server(pieces, disconnect_after_batch=True)
+            try:
+                sock = engine._connect_and_handshake("127.0.0.1", port)
+                self.assertIsNotNone(sock)
+                ok = engine._download_tcp_session(sock, "fake-seeder", "RELAY")
+                thread.join(timeout=3.0)
+                self.assertIsNone(state["error"])
+                self.assertGreaterEqual(len(state["first_batch"]), 2)
+                self.assertFalse(ok)
+                stats = engine._selectors["RELAY"].get_peer_stats("fake-seeder")
+                self.assertEqual(stats.pending_requests, 0)
+                self.assertEqual(stats.failure_count, 1)
             finally:
                 engine.stop()
                 pm.close()

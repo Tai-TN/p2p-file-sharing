@@ -423,6 +423,7 @@ class TransferEngine:
         connection = PeerConnection(self.peer_id, peer_id, self.info_hash, "", 0)
         selector = self._selectors[path]
         pending: deque[Tuple[int, float]] = deque()
+        session_failed = False
         try:
             connection.attach_handshaken_socket(sock)
             if len(connection.bitfield) > self.piece_manager.num_pieces:
@@ -449,6 +450,7 @@ class TransferEngine:
                     # Đưa vào pending ngay sau khi reserve để finally giải phóng nếu gửi lỗi.
                     pending.append((next_piece, time.perf_counter()))
                     if not connection.send_request(next_piece):
+                        session_failed = True
                         return False
 
                 if not self.is_running:
@@ -463,6 +465,7 @@ class TransferEngine:
 
                 response = connection.receive_piece_or_control()
                 if not response:
+                    session_failed = True
                     return False
 
                 resp_type = response.get("type")
@@ -485,12 +488,15 @@ class TransferEngine:
                     or isinstance(resp_piece_idx, bool)
                     or resp_piece_idx != expected_piece_idx
                 ):
+                    session_failed = True
                     return False
 
                 data = self._extract_piece_bytes(response)
                 if data is None:
+                    session_failed = True
                     return False
                 if not self.piece_manager.write_piece(expected_piece_idx, data):
+                    session_failed = True
                     return False
 
                 pending.popleft()
@@ -507,13 +513,19 @@ class TransferEngine:
 
             return self.piece_manager.is_complete()
         except (OSError, EOFError, ValueError) as exc:
+            session_failed = True
             print(f"[TransferEngine {self.peer_id}] Đường {path} lỗi: {exc}")
             return False
         finally:
-            # Giải phóng mọi slot còn sót để pending_requests không bao giờ rò rỉ.
+            # Tối đa 1 lần record_failure cho cả phiên lỗi; khi dừng gọn chỉ release slot.
+            failure_recorded = False
             while pending:
                 pending.popleft()
-                selector.record_failure(peer_id)
+                if session_failed and self.is_running and not failure_recorded:
+                    selector.record_failure(peer_id)
+                    failure_recorded = True
+                else:
+                    selector.release_request(peer_id)
             if self._auto_sock is sock:
                 self._auto_sock = None
             connection.close()
