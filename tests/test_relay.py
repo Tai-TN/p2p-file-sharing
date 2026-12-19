@@ -468,6 +468,7 @@ class RelayTests(unittest.TestCase):
                            return_value=different_srflx):
                     client.start()
                 self.assertEqual(client.nat_info.nat_type, NATType.SYMMETRIC)
+                self.assertTrue(client._signal_channel.is_connected)
 
                 engine = client._new_engine(pm)
                 engine.is_running = True

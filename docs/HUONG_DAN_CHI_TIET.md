@@ -219,7 +219,7 @@ sequenceDiagram
     PeerA-->>Engine: HANDSHAKE_RESPONSE & BITFIELD ([True, True, True])
     
     loop Pipeline TCP/Relay (tối đa 4 request)
-        Engine->>Engine: Lựa chọn mảnh hiếm nhất (Rarest-First) -> Chọn Piece 0
+        Engine->>Engine: Lấy mảnh còn thiếu theo thứ tự FIFO từ missing_pieces() (Rarest-First dùng ở --transport tcp)
         Engine->>PeerA: REQUEST (piece_index=0..3)
         PeerA->>Engine: Binary PIECE [0x01][piece_index][raw bytes]
         Engine->>Disk: write_piece(0, data) -> Verify SHA-256

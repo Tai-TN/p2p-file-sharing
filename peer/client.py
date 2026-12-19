@@ -304,8 +304,8 @@ class P2PClient:
             if peer_id in self._punch_active or now < self._next_punch_signal.get(peer_id, 0.0):
                 return
             self._punch_active.add(peer_id)
-            # Đồng bộ cooldown với PUNCH_RETRY_INTERVAL (6 giây) của TransferEngine.
-            self._next_punch_signal[peer_id] = now + 6.0
+            # Đồng bộ cooldown với TransferEngine.PUNCH_RETRY_INTERVAL.
+            self._next_punch_signal[peer_id] = now + TransferEngine.PUNCH_RETRY_INTERVAL
         print(f"[P2PClient {self.peer_id}] PUNCH_SIGNAL: peer={peer_id} "
               f"UDP={ip}:{udp_port} TCP={tcp_port} → Bắt đầu đục lỗ...")
 

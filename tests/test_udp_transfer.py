@@ -614,6 +614,124 @@ class TestUDPTransfer(unittest.TestCase):
             self.assertTrue(existing_pm.has_piece(0))
             existing_pm.close()
 
+    def test_forged_out_of_bounds_sack_is_ignored(self):
+        """SACK có cum_ack vượt total_packets bị bỏ qua, không xóa pending hay thoát sớm."""
+        total_packets = 4
+        data = os.urandom(total_packets * CHUNK_SIZE)
+        info_hash = "11" * 32
+        meta = {"info_hash": info_hash, "info": {
+            "name": "forged_sack.bin", "file_size": len(data),
+            "piece_length": len(data), "pieces": [hashlib.sha256(data).hexdigest()],
+        }}
+        with tempfile.TemporaryDirectory() as folder:
+            source = os.path.join(folder, "source.bin")
+            with open(source, "wb") as handle:
+                handle.write(data)
+            pm = PieceManager(source, meta)
+            pm.verify_all_pieces()
+            addr = ("127.0.0.1", 11052)
+            manager = FakeManager(("127.0.0.1", 11051), addr)
+            acks = queue.Queue()
+            received_chunks = {}
+            forged_sent = threading.Event()
+
+            def record_sendto(packet, _destination):
+                magic, kind, _, _, seq = HEADER.unpack_from(packet)
+                if magic == MAGIC and kind == DATA:
+                    received_chunks[seq] = packet[HEADER.size:]
+                    if seq == total_packets - 1 and not forged_sent.is_set():
+                        forged_sent.set()
+                        acks.put((SACK, seq, (total_packets + 10, (0, 0, 0, 0))))
+                return len(packet)
+
+            manager._shared_socket.sendto = record_sendto
+            upload = UDPTransfer(manager, lambda key: pm if key == info_hash else None)
+            stats = []
+            upload.on_upload_stats = stats.append
+            worker = threading.Thread(
+                target=upload._send_piece,
+                args=(b"\x01" * 8, 0, pm, addr, acks),
+                daemon=True,
+            )
+            try:
+                worker.start()
+                self.assertTrue(forged_sent.wait(timeout=2.0))
+                deadline = time.monotonic() + 1.0
+                while not acks.empty() and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                # Chờ ngắn (< RTO 0.35s) để chắc chắn _send_piece không thoát sớm sau SACK giả.
+                time.sleep(0.05)
+                self.assertTrue(worker.is_alive())
+                self.assertEqual(stats, [])
+                acks.put((SACK, total_packets - 1, (total_packets, (0, 0, 0, 0))))
+                worker.join(timeout=2.0)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(len(stats), 1)
+                self.assertEqual(stats[0]["acked"], total_packets)
+                self.assertEqual(stats[0]["retransmissions"], 0)
+                reassembled = b"".join(received_chunks[i] for i in range(total_packets))
+                self.assertEqual(hashlib.sha256(reassembled).digest(),
+                                 hashlib.sha256(data).digest())
+            finally:
+                upload.close()
+                worker.join(timeout=1.0)
+                pm.close()
+
+    def test_duplicate_sacks_inside_rtx_cooldown_retransmit_once(self):
+        """Các SACK lặp liên tiếp trong rtx_cooldown chỉ kích hoạt đúng 1 lần Fast Retransmit."""
+        total_packets = 6
+        data = os.urandom(total_packets * CHUNK_SIZE)
+        info_hash = "22" * 32
+        meta = {"info_hash": info_hash, "info": {
+            "name": "dup_sack.bin", "file_size": len(data),
+            "piece_length": len(data), "pieces": [hashlib.sha256(data).hexdigest()],
+        }}
+        with tempfile.TemporaryDirectory() as folder:
+            source = os.path.join(folder, "source.bin")
+            with open(source, "wb") as handle:
+                handle.write(data)
+            pm = PieceManager(source, meta)
+            pm.verify_all_pieces()
+            addr = ("127.0.0.1", 11062)
+            manager = FakeManager(("127.0.0.1", 11061), addr)
+            acks = queue.Queue()
+            sent_seqs = []
+            received_chunks = {}
+            injected = False
+            _, dup_words = _unpack_sack(_pack_sack(0, {1, 2, 3}))
+
+            def record_sendto(packet, _destination):
+                nonlocal injected
+                magic, kind, _, _, seq = HEADER.unpack_from(packet)
+                if magic == MAGIC and kind == DATA:
+                    sent_seqs.append(seq)
+                    received_chunks[seq] = packet[HEADER.size:]
+                    if seq == 4 and not injected:
+                        injected = True
+                        # 5 SACK lặp báo đã nhận {1,2,3} nhưng thiếu gói 0, sau đó chốt đủ mảnh.
+                        for _ in range(5):
+                            acks.put((SACK, 3, (0, dup_words)))
+                        acks.put((SACK, total_packets - 1, (total_packets, (0, 0, 0, 0))))
+                return len(packet)
+
+            manager._shared_socket.sendto = record_sendto
+            upload = UDPTransfer(manager, lambda key: pm if key == info_hash else None)
+            stats = []
+            upload.on_upload_stats = stats.append
+            try:
+                upload._send_piece(b"\x02" * 8, 0, pm, addr, acks)
+                self.assertTrue(injected)
+                self.assertEqual(len(stats), 1)
+                self.assertEqual(stats[0]["acked"], total_packets)
+                self.assertEqual(stats[0]["retransmissions"], 1)
+                self.assertEqual(sent_seqs.count(0), 2)
+                reassembled = b"".join(received_chunks[i] for i in range(total_packets))
+                self.assertEqual(hashlib.sha256(reassembled).digest(),
+                                 hashlib.sha256(data).digest())
+            finally:
+                upload.close()
+                pm.close()
+
 
 if __name__ == "__main__":
     unittest.main()
