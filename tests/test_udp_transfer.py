@@ -11,10 +11,12 @@ import socket
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-import nat.udp_transfer as udp_transfer
-from nat.udp_transfer import UDPTransfer, HEADER, MAGIC, DATA, ACK, CHUNK_SIZE
+from nat.udp_transfer import (
+    UDPTransfer, HEADER, MAGIC, DATA, ACK, SACK, CHUNK_SIZE, WINDOW, MAX_WINDOW,
+    _pack_sack, _unpack_sack,
+)
 from nat.stun_client import NATInfo, NATType, STUNClient
-from nat.hole_punch import UDPHolePuncher, ACK_PREFIX
+from nat.hole_punch import HolePunchManager, UDPHolePuncher, ACK_PREFIX
 from peer.client import P2PClient
 from peer.transfer_engine import TransferEngine
 from storage.metainfo import create_metainfo, save_metainfo
@@ -41,7 +43,6 @@ class FakeSocket:
             raise OSError("unexpected destination")
         if len(data) >= HEADER.size:
             magic, kind, _, _, seq = HEADER.unpack_from(data)
-            sack_kind = getattr(udp_transfer, "SACK", None)
             if magic == MAGIC and kind == DATA:
                 self.data_sent += 1
                 if seq == 3 and self.drop_once:
@@ -53,14 +54,13 @@ class FakeSocket:
             elif magic == MAGIC and kind == ACK and seq == 3 and self.drop_ack_once:
                 self.drop_ack_once = False
                 return len(data)
-            elif sack_kind is not None and magic == MAGIC and kind == sack_kind:
+            elif magic == MAGIC and kind == SACK:
                 self.sack_sent += 1
                 self._sack_seen += 1
                 if self._sack_seen in self.drop_sack_indices:
                     self.drop_sack_indices.remove(self._sack_seen)
                     return len(data)
-                unpack = getattr(udp_transfer, "_unpack_sack", None)
-                parsed = unpack(data[HEADER.size:]) if unpack else None
+                parsed = _unpack_sack(data[HEADER.size:])
                 if (self.drop_ack_once and parsed is not None
                         and self.completion_cum_ack is not None
                         and parsed[0] == self.completion_cum_ack):
@@ -282,17 +282,17 @@ class TestUDPTransfer(unittest.TestCase):
             transfer.close()
 
     def test_sack_256bit_pack_and_unpack_covers_full_max_window(self):
-        self.assertEqual(udp_transfer.CHUNK_SIZE, 1200)
-        self.assertEqual(udp_transfer.WINDOW, 64)
-        self.assertEqual(udp_transfer.MAX_WINDOW, 256)
+        self.assertEqual(CHUNK_SIZE, 1200)
+        self.assertEqual(WINDOW, 64)
+        self.assertEqual(MAX_WINDOW, 256)
         received = set(range(10)) | {150, 266}
-        payload = udp_transfer._pack_sack(10, received)
+        payload = _pack_sack(10, received)
         self.assertEqual(len(payload), 36)
-        cum_ack, words = udp_transfer._unpack_sack(payload)
+        cum_ack, words = _unpack_sack(payload)
         self.assertEqual(cum_ack, 10)
         sacked = {cum_ack + 1 + k for k in range(256) if (words[k >> 6] >> (k & 63)) & 1}
         self.assertEqual(sacked, {150, 266})
-        self.assertIsNone(udp_transfer._unpack_sack(b"short"))
+        self.assertIsNone(_unpack_sack(b"short"))
 
     def test_udp_fast_retransmit_and_sack_recover_under_heavy_loss(self):
         data = os.urandom(200 * 1024)
@@ -337,29 +337,68 @@ class TestUDPTransfer(unittest.TestCase):
                 download.close()
 
     def test_upload_limit_is_per_peer_up_to_total_cap(self):
+        """Mỗi peer tối đa 4 phiên upload song song và tổng toàn cục không vượt 16."""
         class AvailablePiece:
             num_pieces = 1
 
             def has_piece(self, _index):
                 return True
 
-        peer_a = ("127.0.0.1", 11042)
-        peer_b = ("127.0.0.1", 11043)
-        manager = FakeManager(("127.0.0.1", 11041), peer_a)
-        manager.has_endpoint = lambda addr: addr in (peer_a, peer_b)
+        peers = [("127.0.0.1", 11042 + i) for i in range(5)]
+        manager = FakeManager(("127.0.0.1", 11041), peers[0])
+        manager.has_endpoint = lambda addr: addr in peers
         transfer = UDPTransfer(manager, lambda _hash: AvailablePiece())
         try:
             with patch("nat.udp_transfer.threading.Thread"):
                 for index in range(5):
                     transfer._handle_request(index.to_bytes(8, "big"), 0,
-                                             b"a" * 32, peer_a)
+                                             b"a" * 32, peers[0])
                 self.assertEqual(len(transfer._uploads), 4)
-                for index in range(5, 10):
-                    transfer._handle_request(index.to_bytes(8, "big"), 0,
-                                             b"a" * 32, peer_b)
-                self.assertEqual(len(transfer._uploads), 8)
+                nonce_id = 5
+                for peer in peers[1:]:
+                    for _ in range(4):
+                        transfer._handle_request(nonce_id.to_bytes(8, "big"), 0,
+                                                 b"a" * 32, peer)
+                        nonce_id += 1
+                self.assertEqual(len(transfer._uploads), 16)
         finally:
             transfer.close()
+
+    def test_handle_punch_signal_serializes_with_punch_lock_without_blocking_socket_lock(self):
+        """Hai tín hiệu punch đồng thời được tuần tự hóa bằng _punch_lock và không giữ _socket_lock."""
+        mgr = HolePunchManager(my_peer_id="peer_sync", local_port=0)
+        state_lock = threading.Lock()
+        active = 0
+        max_active = 0
+        socket_lock_free = []
+
+        def fake_punch(remote_ip, remote_udp_port, remote_peer_id, timeout, candidates):
+            nonlocal active, max_active
+            with state_lock:
+                active += 1
+                max_active = max(max_active, active)
+            acquired = mgr._socket_lock.acquire(blocking=False)
+            socket_lock_free.append(acquired)
+            if acquired:
+                mgr._socket_lock.release()
+            time.sleep(0.05)
+            with state_lock:
+                active -= 1
+            mgr.puncher.last_target_addr = (remote_ip, remote_udp_port)
+            return True, None
+
+        with patch.object(mgr.puncher, "punch", side_effect=fake_punch):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(mgr.handle_punch_signal,
+                                 {"peer_id": "p1", "ip": "127.0.0.1", "udp_port": 12001})
+                f2 = pool.submit(mgr.handle_punch_signal,
+                                 {"peer_id": "p2", "ip": "127.0.0.1", "udp_port": 12002})
+                r1, r2 = f1.result(timeout=2), f2.result(timeout=2)
+        self.assertEqual(max_active, 1)
+        self.assertEqual(socket_lock_free, [True, True])
+        self.assertTrue(r1["udp_success"] and r2["udp_success"])
+        self.assertEqual(mgr.get_endpoint("p1"), ("127.0.0.1", 12001))
+        self.assertEqual(mgr.get_endpoint("p2"), ("127.0.0.1", 12002))
 
     def test_engine_limits_parallel_pieces_and_cancels_on_failure(self):
         data = os.urandom(8 * 4096)

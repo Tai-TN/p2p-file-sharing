@@ -193,6 +193,7 @@ class HolePunchManager:
         self.local_port = local_port
         self.puncher = UDPHolePuncher(local_port=local_port, my_peer_id=my_peer_id)
         self._socket_lock = threading.Lock()
+        self._punch_lock = threading.Lock()
         self._shared_socket: Optional[socket.socket] = None
         self._keepalive_stop = threading.Event()
         self._keepalive_thread: Optional[threading.Thread] = None
@@ -347,32 +348,34 @@ class HolePunchManager:
             "tcp_connected": False,
         }
 
-        # 1. Khởi chạy đục lỗ UDP mà không giữ _socket_lock trong lúc punch() chờ tối đa 5s.
+        # 1. Đục lỗ UDP: tuần tự hóa self.puncher bằng _punch_lock và không giữ _socket_lock khi chờ 5s.
         if remote_udp > 0:
-            with self._socket_lock:
-                has_shared = self._shared_socket is not None
-            inbox = queue.Queue(maxsize=128) if has_shared else None
-            if inbox is not None:
-                with self._inboxes_lock:
-                    self._inboxes[remote_peer_id] = inbox
-                self.puncher.incoming = inbox
-            try:
-                success, udp_sock = self.puncher.punch(
-                    remote_ip=remote_ip,
-                    remote_udp_port=remote_udp,
-                    remote_peer_id=remote_peer_id,
-                    timeout=5.0,
-                    candidates=signal_msg.get("candidates", []),
-                )
-            finally:
-                self.puncher.incoming = None
+            with self._punch_lock:
+                with self._socket_lock:
+                    has_shared = self._shared_socket is not None
+                inbox = queue.Queue(maxsize=128) if has_shared else None
                 if inbox is not None:
                     with self._inboxes_lock:
-                        self._inboxes.pop(remote_peer_id, None)
+                        self._inboxes[remote_peer_id] = inbox
+                    self.puncher.incoming = inbox
+                try:
+                    success, udp_sock = self.puncher.punch(
+                        remote_ip=remote_ip,
+                        remote_udp_port=remote_udp,
+                        remote_peer_id=remote_peer_id,
+                        timeout=5.0,
+                        candidates=signal_msg.get("candidates", []),
+                    )
+                    last_target = self.puncher.last_target_addr if success else None
+                finally:
+                    self.puncher.incoming = None
+                    if inbox is not None:
+                        with self._inboxes_lock:
+                            self._inboxes.pop(remote_peer_id, None)
             result["udp_success"] = success
-            if success and self.puncher.last_target_addr:
+            if last_target:
                 with self._inboxes_lock:
-                    self._connected_endpoints[remote_peer_id] = self.puncher.last_target_addr
+                    self._connected_endpoints[remote_peer_id] = last_target
             if udp_sock is not None:
                 with self._socket_lock:
                     is_shared = udp_sock is self._shared_socket

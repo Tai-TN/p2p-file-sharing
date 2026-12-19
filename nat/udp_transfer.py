@@ -443,8 +443,8 @@ class UDPTransfer:
                     next_seq += 1
                     sent_in_burst += 1
                 if sent_in_burst > 0 and len(pending) >= 4 and acks.empty():
-                    # Pacing nhẹ theo chùm 4 gói để tránh dồn burst làm tràn bộ đệm NAT.
-                    pace = min(0.005, max(0.0005, (srtt or 0.02) / max(cwnd, 8.0) * 4))
+                    # Pacing nhẹ theo đúng số gói vừa gửi để tránh dồn burst làm tràn bộ đệm NAT.
+                    pace = min(0.005, max(0.0005, (srtt or 0.02) / max(cwnd, 8.0) * sent_in_burst))
                     time.sleep(pace)
 
                 # Rút toàn bộ hàng đợi ACK/SACK mỗi vòng; chỉ chặn tối đa 15ms khi hết hạn ngạch gửi.
@@ -473,6 +473,9 @@ class UDPTransfer:
                                 _record_rtt(sent_at, now)
                     elif kind == SACK and sack_data is not None:
                         cum_ack, words = sack_data
+                        if cum_ack > total_packets:
+                            # Bỏ qua SACK sai biên từ mạng không đáng tin cậy.
+                            continue
                         newly_confirmed: dict[int, float] = {}
                         for pseq in list(pending.keys()):
                             if pseq < cum_ack:
@@ -497,9 +500,9 @@ class UDPTransfer:
                             if sample_seq is not None:
                                 _record_rtt(newly_confirmed[sample_seq], now)
 
-                        # Fast Retransmit khi SACK báo >= 3 gói đã tới sau cum_ack.
+                        # Fast Retransmit khi SACK báo >= 3 gói đã tới sau cum_ack (chờ ít nhất 1 RTT khi lặp).
                         sacked_beyond = sum(w.bit_count() for w in words)
-                        rtx_cooldown = max(0.03, (srtt or 0.05) * 0.5)
+                        rtx_cooldown = max(0.05, srtt or 0.05)
                         if (sacked_beyond >= 3 and cum_ack in pending
                                 and now - last_rtx_at.get(cum_ack, -1e9) >= rtx_cooldown):
                             if not self._send(DATA, nonce, piece, cum_ack, chunks[cum_ack], addr):
