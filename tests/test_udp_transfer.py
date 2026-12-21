@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 from nat.udp_transfer import UDPTransfer, HEADER, MAGIC, DATA, ACK
 from nat.stun_client import NATInfo, NATType, STUNClient
-from nat.hole_punch import UDPHolePuncher, ACK_PREFIX
+from nat.hole_punch import UDPHolePuncher, ACK_PREFIX, build_punch_packet
+from protocol.secure import UdpSession, new_keypair
 from peer.client import P2PClient
 from peer.transfer_engine import TransferEngine
 from storage.metainfo import create_metainfo, save_metainfo
@@ -49,12 +50,24 @@ class FakeManager:
         self._shared_socket = FakeSocket(address)
         self._shared_socket.manager = self
         self.on_data_packet = None
+        self.session = None
 
     def get_endpoint(self, _peer_id):
         return self.remote_address
 
     def has_endpoint(self, address):
         return address == self.remote_address
+
+    def get_session(self, address):
+        return self.session if address == self.remote_address else None
+
+
+def attach_sessions(a, b):
+    """Gắn khóa phiên UDP cho hai FakeManager như sau khi đục lỗ thành công."""
+    key_a, pub_a = new_keypair()
+    key_b, pub_b = new_keypair()
+    a.session = UdpSession(key_a, pub_b, "peer_b")
+    b.session = UdpSession(key_b, pub_a, "peer_a")
 
 
 class TestUDPTransfer(unittest.TestCase):
@@ -88,7 +101,7 @@ class TestUDPTransfer(unittest.TestCase):
         sock = SendSocket()
         inbox = queue.Queue()
         alternate = ("203.0.113.2", 40002)
-        inbox.put((ACK_PREFIX + b"peer_B", alternate))
+        inbox.put((build_punch_packet(ACK_PREFIX, "peer_B", new_keypair()[1]), alternate))
         puncher = UDPHolePuncher(6881, "peer_A", shared_socket=sock, incoming=inbox)
         success, _ = puncher.punch("203.0.113.2", 30001, "peer_B", 0.5,
                                    candidates=[{"ip": alternate[0], "port": alternate[1]}])
@@ -165,6 +178,7 @@ class TestUDPTransfer(unittest.TestCase):
             b = FakeManager(("127.0.0.1", 11002), ("127.0.0.1", 11001))
             a._shared_socket.remote = b._shared_socket
             b._shared_socket.remote = a._shared_socket
+            attach_sessions(a, b)
             b._shared_socket.drop_ack_once = True
             upload = UDPTransfer(a, lambda key: seeder_pm if key == info_hash else None)
             download = UDPTransfer(b, lambda _: None)
@@ -191,6 +205,8 @@ class TestUDPTransfer(unittest.TestCase):
             finally:
                 upload.close()
                 download.close()
+                seeder_pm.close()
+                leecher_pm.close()
 
     def test_four_piece_requests_overlap_and_verify_sha256(self):
         data = os.urandom(4 * 40_000)
@@ -213,6 +229,7 @@ class TestUDPTransfer(unittest.TestCase):
             b = FakeManager(("127.0.0.1", 11012), ("127.0.0.1", 11011))
             a._shared_socket.remote = b._shared_socket
             b._shared_socket.remote = a._shared_socket
+            attach_sessions(a, b)
             upload = UDPTransfer(a, lambda key: seeder_pm if key == info_hash else None,
                                  window=48)
             download = UDPTransfer(b, lambda _: None)
@@ -230,6 +247,74 @@ class TestUDPTransfer(unittest.TestCase):
             finally:
                 upload.close()
                 download.close()
+                seeder_pm.close()
+                leecher_pm.close()
+
+    def test_packets_on_wire_are_encrypted_and_request_replay_ignored(self):
+        data = os.urandom(5000)
+        info_hash = "ab" * 32
+        meta = {"info_hash": info_hash, "info": {
+            "name": "wire.bin", "file_size": len(data),
+            "piece_length": len(data), "pieces": [hashlib.sha256(data).hexdigest()],
+        }}
+        with tempfile.TemporaryDirectory() as folder:
+            source = os.path.join(folder, "source.bin")
+            with open(source, "wb") as handle:
+                handle.write(data)
+            seeder_pm = PieceManager(source, meta)
+            seeder_pm.verify_all_pieces()
+            a = FakeManager(("127.0.0.1", 11031), ("127.0.0.1", 11032))
+            b = FakeManager(("127.0.0.1", 11032), ("127.0.0.1", 11031))
+            a._shared_socket.remote = b._shared_socket
+            b._shared_socket.remote = a._shared_socket
+            a._shared_socket.drop_once = b._shared_socket.drop_once = False
+            attach_sessions(a, b)
+            wire = []
+            for sock in (a._shared_socket, b._shared_socket):
+                original = sock.sendto
+                sock.sendto = (lambda orig: lambda d, addr: (wire.append(d), orig(d, addr))[1])(original)
+            upload = UDPTransfer(a, lambda key: seeder_pm if key == info_hash else None)
+            download = UDPTransfer(b, lambda _: None)
+            try:
+                self.assertEqual(download.request_piece("seeder", info_hash, 0, len(data), 5), data)
+                captured = b"".join(wire)
+                self.assertNotIn(bytes.fromhex(info_hash), captured)  # REQUEST đã mã hóa
+                self.assertNotIn(data[:64], captured)                  # DATA đã mã hóa
+                deadline = time.monotonic() + 3
+                while upload._uploads and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                request = next(d for d in wire if HEADER.unpack_from(d)[1] == 1)
+                sent_before = len(wire)
+                upload.handle_packet(request, b.address)  # kẻ tấn công phát lại REQUEST cũ
+                time.sleep(0.2)
+                self.assertEqual(len(wire), sent_before, "REQUEST phát lại không được gửi lại mảnh")
+            finally:
+                upload.close()
+                download.close()
+                seeder_pm.close()
+
+    def test_tampered_or_unknown_packets_are_dropped(self):
+        a = FakeManager(("127.0.0.1", 11041), ("127.0.0.1", 11042))
+        b = FakeManager(("127.0.0.1", 11042), ("127.0.0.1", 11041))
+        a._shared_socket.remote = b._shared_socket
+        b._shared_socket.remote = a._shared_socket
+        attach_sessions(a, b)
+        requests = []
+        upload = UDPTransfer(a, lambda key: None)
+        upload._handle_request = lambda *args: requests.append(args)
+        try:
+            header = HEADER.pack(MAGIC, 1, b"n" * 8, 0, 0)
+            good = header + b.session.seal(header, b"\xab" * 32)
+            tampered = bytearray(good)
+            tampered[14] ^= 1                    # sửa số mảnh ở phần đầu (AAD)
+            upload.handle_packet(bytes(tampered), b.address)
+            upload.handle_packet(header + b"\xab" * 32, b.address)  # gói bản rõ kiểu cũ
+            upload.handle_packet(good, ("127.0.0.1", 9))            # địa chỉ chưa có khóa
+            self.assertEqual(requests, [])
+            upload.handle_packet(good, b.address)
+            self.assertEqual(len(requests), 1)
+        finally:
+            upload.close()
 
     def test_upload_session_limit_stays_at_four(self):
         class AvailablePiece:
@@ -239,6 +324,7 @@ class TestUDPTransfer(unittest.TestCase):
                 return True
 
         manager = FakeManager(("127.0.0.1", 11021), ("127.0.0.1", 11022))
+        attach_sessions(manager, FakeManager(("127.0.0.1", 11022), ("127.0.0.1", 11021)))
         transfer = UDPTransfer(manager, lambda _hash: AvailablePiece())
         try:
             with patch("nat.udp_transfer.threading.Thread"):
@@ -311,6 +397,8 @@ class TestUDPTransfer(unittest.TestCase):
             self.assertTrue(engine._udp_session_cancel.is_set())
             self.assertEqual(failed.calls.count(0), 3)
             self.assertEqual(failed.active, 0)
+            pm.close()
+            engine.piece_manager.close()  # Windows không xóa được tệp đang mở
 
     def test_engine_stop_cancels_parallel_udp_requests(self):
         data = os.urandom(4 * 4096)
@@ -370,6 +458,7 @@ class TestUDPTransfer(unittest.TestCase):
                 json.dump({"info_hash": meta["info_hash"], "bitfield": [True]}, handle)
             engine._load_progress()
             self.assertFalse(pm.has_piece(0))
+            pm.close()
 
     def test_tracker_rejects_bad_candidate_list(self):
         valid = [{"ip": "192.168.1.2", "port": 6881, "type": "host"}]

@@ -179,15 +179,16 @@ function renderDetail(t) {
       ["Còn lại", eta],
       ["Lưu tại", dir, dir],
     ];
+    if (t.path) body += `<div class="small sec mt row-flex">Kết nối: ${pathBadge(t.path)}</div>`;
     body += t.download_peers.length
       ? peerTable(`Đang tải từ ${t.download_peers.length} peer`,
-          ["Peer", "Có mảnh", "Tốc độ", "Đã nhận"],
-          t.download_peers.map((p) => [
-            `${esc(p.peer_id)} <span class="muted">· ${esc(p.ip)}</span>`,
-            `${p.have}/${t.num_pieces}`,
-            p.rate > 0 ? fmtRate(p.rate) : `<span class="muted">chờ</span>`,
-            fmtBytes(p.received),
-          ]))
+        ["Peer", "Có mảnh", "Tốc độ", "Đã nhận"],
+        t.download_peers.map((p) => [
+          `${esc(p.peer_id)} <span class="muted">· ${esc(p.ip)}</span>`,
+          `${p.have}/${t.num_pieces}`,
+          p.rate > 0 ? fmtRate(p.rate) : `<span class="muted">chờ</span>`,
+          fmtBytes(p.received),
+        ]))
       : `<div class="notice amber mt">${icon("info")}<span>Chưa tìm thấy peer nào có file này. App sẽ tự hỏi lại tracker.</span></div>`;
   } else if (t.state === "paused") {
     title = `${icon("pause")}<span>Tạm dừng: ${esc(t.name)}</span>`;
@@ -228,7 +229,7 @@ function renderDetail(t) {
   if (t.upload_peers.length && t.state !== "paused") {
     const CHOKE = { unchoked: ["Unchoke", "green"], optimistic: ["Optimistic", "amber"], choked: ["Choke", "gray"] };
     body += peerTable(t.state === "seeding" ? `Peer đang tải từ bạn (${t.upload_peers.length})` : `Peer đang tải từ bạn (${t.upload_peers.length})`,
-      ["Peer", "Tốc độ", "Đã gửi", "Trạng thái"],
+      ["Peer", "Tốc độ", "Đã gửi", "Trạng thái", "Kết nối"],
       t.upload_peers.map((p) => {
         const [label, color] = CHOKE[p.choke_state] || [p.choke_state, "gray"];
         return [
@@ -236,8 +237,9 @@ function renderDetail(t) {
           fmtRate(p.rate),
           fmtBytes(p.sent),
           `<span class="pill ${color}">${label}</span>`,
+          pathBadge(p.path),
         ];
-      }));
+      }), "peers-grid5");
   } else if (t.state === "seeding") {
     body += `<div class="small muted mt">Chưa có peer nào đang tải file này từ bạn.</div>`;
   }
@@ -249,12 +251,20 @@ function renderDetail(t) {
   </div>`;
 }
 
-function peerTable(caption, headers, rows) {
+function peerTable(caption, headers, rows, grid = "peers-grid") {
   return `<div class="small sec mt" style="margin-bottom:2px">${esc(caption)}</div>
     <div class="table">
-      <div class="tr head peers-grid">${headers.map((h) => `<span>${h}</span>`).join("")}</div>
-      ${rows.map((r) => `<div class="tr peers-grid small">${r.map((c, i) => `<span class="${i === 0 ? "ellipsis" : ""}">${c}</span>`).join("")}</div>`).join("")}
+      <div class="tr head ${grid}">${headers.map((h) => `<span>${h}</span>`).join("")}</div>
+      ${rows.map((r) => `<div class="tr ${grid} small">${r.map((c, i) => `<span class="${i === 0 ? "ellipsis" : ""}">${c}</span>`).join("")}</div>`).join("")}
     </div>`;
+}
+
+// Đường truyền của kết nối; mọi đường (TCP, relay, UDP) đều mã hóa X25519 + AES-256-GCM.
+const PATH_LABELS = { DIRECT_TCP: "TCP", RELAY: "Relay", DIRECT_UDP: "UDP" };
+
+function pathBadge(path) {
+  if (!path) return `<span class="muted">—</span>`;
+  return `<span class="pill green path" title="Đã mã hóa: X25519 + AES-256-GCM">${icon("lock")}${esc(PATH_LABELS[path] || path)} · đã mã hóa</span>`;
 }
 
 async function removeTask(hash) {

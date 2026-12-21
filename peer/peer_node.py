@@ -13,6 +13,7 @@ from protocol.messages import (
     create_choke_msg,
     create_unchoke_msg,
 )
+from protocol.secure import SecureChannel, new_keypair
 from .choking import ChokingManager
 from .stats import RateMeter
 
@@ -177,18 +178,20 @@ class PeerNode:
 
     # ── Xử lý từng kết nối Peer ─────────────────────────────────────── #
 
-    def serve_socket(self, conn: socket.socket, addr: Tuple[str, int]) -> None:
+    def serve_socket(self, conn: socket.socket, addr: Tuple[str, int],
+                     via_relay: bool = False) -> None:
         """Phục vụ cả direct TCP inbound và socket đã ghép qua relay."""
         if not self.is_running:
             conn.close()
             return
         thread = threading.Thread(target=self._handle_peer_connection,
-                                  args=(conn, addr), daemon=True)
+                                  args=(conn, addr, via_relay), daemon=True)
         with self._sock_lock:
             self._handler_threads.add(thread)
         thread.start()
 
-    def _handle_peer_connection(self, conn: socket.socket, addr: Tuple[str, int]) -> None:
+    def _handle_peer_connection(self, conn: socket.socket, addr: Tuple[str, int],
+                                via_relay: bool = False) -> None:
         """
         Phục vụ 1 kết nối P2P theo giao thức:
           1. Nhận HANDSHAKE → tra info_hash → tìm PieceManager
@@ -219,10 +222,6 @@ class PeerNode:
             if not remote_peer_id:
                 return
 
-            self._choking.register_peer(remote_peer_id)
-            with self._sock_lock:
-                self._socket_peers.setdefault(remote_peer_id, set()).add(conn)
-
             # Tra bảng tìm PieceManager tương ứng với file được yêu cầu
             with self._pm_lock:
                 pm = self._piece_managers.get(info_hash)
@@ -230,20 +229,47 @@ class PeerNode:
             if pm is None:
                 return  # Không có file này → đóng kết nối
 
+            # Trao đổi khóa: thiếu hoặc sai pubkey thì từ chối, không cho rơi về bản rõ.
+            private_key, my_pubkey = new_keypair()
+            try:
+                secure = SecureChannel(conn, private_key, msg.get("pubkey"),
+                                       info_hash, is_initiator=False)
+            except ValueError:
+                return
+
+            # HANDSHAKE_RESPONSE vẫn là bản rõ vì máy kia chưa có khóa chung.
+            if not self._send(conn, {
+                "type": MessageType.HANDSHAKE_RESPONSE.value,
+                "info_hash": info_hash,
+                "peer_id": self.peer_id,
+                "pubkey": my_pubkey,
+            }):
+                return
+
+            # Từ đây chỉ dùng kênh mã hóa: thay socket thô trong mọi bảng quản lý socket.
+            # Chỉ thêm vào _socket_peers sau bước này, để luồng Tit-for-Tat không gửi
+            # UNCHOKE dạng bản rõ lên kết nối.
+            with self._sock_lock:
+                send_lock = self._send_locks.pop(conn)
+                sent_state = self._sent_choking_states.pop(conn)
+                conn = secure
+                self._active_sockets[key] = conn
+                self._send_locks[conn] = send_lock
+                self._sent_choking_states[conn] = sent_state
+                self._socket_peers.setdefault(remote_peer_id, set()).add(conn)
+            self._choking.register_peer(remote_peer_id)
+
             # Ghi nhận peer đang kết nối cho file này (hiển thị trên giao diện).
             with self._stats_lock:
                 entry = self._file_peers.setdefault(info_hash, {}).setdefault(
                     remote_peer_id, {"ip": addr[0], "sockets": 0}
                 )
                 entry["sockets"] += 1
+                # Đường truyền cho giao diện; mọi kết nối tới PeerNode đều đã mã hóa.
+                entry["path"] = "RELAY" if via_relay else "DIRECT_TCP"
             stats_info_hash = info_hash
 
-            # Bước 2: Phản hồi handshake và gửi BITFIELD
-            self._send(conn, {
-                "type": MessageType.HANDSHAKE_RESPONSE.value,
-                "info_hash": info_hash,
-                "peer_id": self.peer_id,
-            })
+            # Bước 2: gửi BITFIELD (đã mã hóa)
             self._send(conn, create_bitfield_msg(pm.get_bitfield()))
 
             # Bước 3: Vòng lặp phục vụ REQUEST
@@ -429,6 +455,7 @@ class PeerNode:
                 "rate": meter.rate() if meter else 0.0,
                 "sent": meter.total if meter else 0,
                 "choke_state": choke_state,
+                "path": info.get("path", "DIRECT_TCP"),
             })
         result.sort(key=lambda p: (-p["rate"], p["peer_id"]))
         return result

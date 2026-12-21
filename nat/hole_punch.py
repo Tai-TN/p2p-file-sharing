@@ -11,6 +11,13 @@ Cách hoạt động:
   2. Mỗi bên gửi liên tục các gói UDP probe tới (public_ip, udp_port) của bên kia.
   3. Khi gói tin chạm vào NAT của đối phương, NAT mở outbound mapping.
   4. Gói tin tiếp theo đi xuyên qua thành công → 2 bên trao đổi ACK xác nhận đục lỗ thành công.
+
+Mã hóa (tài liệu thiết kế, mục 5.2):
+  - Mỗi lần mở app, HolePunchManager tạo một cặp khóa X25519 và dùng cho mọi lần đục lỗ.
+  - Gói đục lỗ mang khóa công khai: P2P_PUNCH:<peer_id>:<pubkey> và P2P_ACK:<peer_id>:<pubkey>.
+  - Đục lỗ thành công thì lưu UdpSession (khóa phiên) theo địa chỉ của bên kia; mọi gói
+    dữ liệu UDP sau đó được mã hóa bằng khóa này (nat/udp_transfer.py).
+  - Gói đục lỗ không có pubkey hợp lệ (máy bản cũ) bị bỏ qua: không lập đường UDP bản rõ.
 """
 
 import time
@@ -22,12 +29,46 @@ import ipaddress
 from typing import Optional, Tuple, Dict, Any
 
 from nat.stun_client import _build_binding_request, _build_transaction_id
+from protocol.secure import UdpSession, new_keypair, _decode_public
 
 logger = logging.getLogger(__name__)
 
 # Tiêu đề gói tin probe và ack để đục lỗ NAT
 PROBE_PREFIX = b"P2P_PUNCH:"
 ACK_PREFIX   = b"P2P_ACK:"
+
+
+def build_punch_packet(prefix: bytes, peer_id: str, pubkey_b64: str) -> bytes:
+    """Gói đục lỗ: <tiền tố><peer_id>:<pubkey base64>."""
+    return prefix + peer_id.encode("ascii") + b":" + pubkey_b64.encode("ascii")
+
+
+def _valid_peer_id(raw: bytes) -> bool:
+    return 1 <= len(raw) <= 64 and all(
+        48 <= b <= 57 or 65 <= b <= 90 or 97 <= b <= 122 or b in (45, 95) for b in raw)
+
+
+def parse_punch_packet(data: bytes) -> Optional[Tuple[bool, str, str]]:
+    """Tách gói đục lỗ thành (là probe?, peer_id, pubkey); None nếu sai định dạng.
+
+    peer_id chỉ gồm chữ, số, '-' và '_' nên dấu ':' cuối cùng luôn ngăn cách peer_id
+    với pubkey. Gói kiểu cũ (không có pubkey) trả về None.
+    """
+    if data.startswith(PROBE_PREFIX):
+        is_probe, rest = True, data[len(PROBE_PREFIX):]
+    elif data.startswith(ACK_PREFIX):
+        is_probe, rest = False, data[len(ACK_PREFIX):]
+    else:
+        return None
+    peer_raw, sep, key_raw = rest.rpartition(b":")
+    if not sep or not _valid_peer_id(peer_raw) or len(key_raw) != 44:
+        return None
+    try:
+        pubkey = key_raw.decode("ascii")
+        _decode_public(pubkey)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return is_probe, peer_raw.decode("ascii"), pubkey
 
 
 class UDPHolePuncher:
@@ -38,12 +79,18 @@ class UDPHolePuncher:
 
     def __init__(self, local_port: int, my_peer_id: str,
                  shared_socket: Optional[socket.socket] = None,
-                 incoming: Optional[queue.Queue] = None):
+                 incoming: Optional[queue.Queue] = None,
+                 private_key=None):
         self.local_port = local_port
         self.my_peer_id = my_peer_id
         self.shared_socket = shared_socket
         self.incoming = incoming
         self.last_target_addr: Optional[Tuple[str, int]] = None
+        self.last_peer_pubkey: Optional[str] = None
+        if private_key is None:  # puncher dùng độc lập (test): tự tạo khóa
+            private_key, _ = new_keypair()
+        self.private_key = private_key
+        self.pubkey = UdpSession.public_b64(private_key)
 
     def punch(self, remote_ip: str, remote_udp_port: int,
               remote_peer_id: str = "", timeout: float = 3.0,
@@ -81,10 +128,9 @@ class UDPHolePuncher:
         if self.incoming is None:
             sock.settimeout(0.08)  # chỉ puncher độc lập đọc trực tiếp từ socket
 
-        probe_payload = f"{PROBE_PREFIX.decode()}{self.my_peer_id}".encode("utf-8")
-        ack_payload   = f"{ACK_PREFIX.decode()}{self.my_peer_id}".encode("utf-8")
-        expected_probe = PROBE_PREFIX + remote_peer_id.encode("utf-8") if remote_peer_id else None
-        expected_ack = ACK_PREFIX + remote_peer_id.encode("utf-8") if remote_peer_id else None
+        probe_payload = build_punch_packet(PROBE_PREFIX, self.my_peer_id, self.pubkey)
+        ack_payload   = build_punch_packet(ACK_PREFIX, self.my_peer_id, self.pubkey)
+        remote_pubkey: Optional[str] = None  # khóa công khai nhận được đầu tiên của đối phương
 
         targets = [(remote_ip, remote_udp_port)]
         for candidate in (candidates or [])[:8]:
@@ -97,6 +143,7 @@ class UDPHolePuncher:
                 continue
         target_addr = targets[0]
         self.last_target_addr = None
+        self.last_peer_pubkey = None
         deadline = time.time() + timeout
 
         got_peer_probe = False
@@ -130,8 +177,20 @@ class UDPHolePuncher:
                     if not data:
                         continue
 
-                    # Kiểm tra xem có phải gói từ đối phương không
-                    if (data == expected_probe if expected_probe else data.startswith(PROBE_PREFIX)):
+                    # Chỉ nhận gói đục lỗ đúng định dạng mới, đúng peer_id và giữ nguyên
+                    # một khóa công khai trong suốt lần đục lỗ này.
+                    parsed = parse_punch_packet(data)
+                    if parsed is None:
+                        continue
+                    is_probe, sender_id, sender_pubkey = parsed
+                    if remote_peer_id and sender_id != remote_peer_id:
+                        continue
+                    if remote_pubkey is None:
+                        remote_pubkey = sender_pubkey
+                    elif sender_pubkey != remote_pubkey:
+                        continue
+
+                    if is_probe:
                         if not got_peer_probe:
                             logger.info(f"[UDPHolePuncher {self.my_peer_id}] Đã nhận probe UDP từ {addr}")
                         got_peer_probe = True
@@ -140,13 +199,14 @@ class UDPHolePuncher:
                             targets.append(addr)
                         # Gửi ACK phản hồi ngay lập tức
                         sock.sendto(ack_payload, target_addr)
-                    elif (data == expected_ack if expected_ack else data.startswith(ACK_PREFIX)):
+                    else:
                         confirmed_ack = True
                         # Đối phương đã nhận được probe của mình và trả lời ACK
                         logger.info(f"[UDPHolePuncher {self.my_peer_id}] Đục lỗ UDP THÀNH CÔNG tới {addr}!")
                         sock.sendto(ack_payload, addr)
                         keep_socket = True
                         self.last_target_addr = addr
+                        self.last_peer_pubkey = remote_pubkey
                         return True, sock
 
                 except (socket.timeout, queue.Empty):
@@ -191,7 +251,10 @@ class HolePunchManager:
     def __init__(self, my_peer_id: str, local_port: int):
         self.my_peer_id = my_peer_id
         self.local_port = local_port
-        self.puncher = UDPHolePuncher(local_port=local_port, my_peer_id=my_peer_id)
+        # Một cặp khóa X25519 cho mỗi lần mở app (tài liệu thiết kế, mục 5.2)
+        self._udp_private, self.udp_pubkey = new_keypair()
+        self.puncher = UDPHolePuncher(local_port=local_port, my_peer_id=my_peer_id,
+                                      private_key=self._udp_private)
         self._socket_lock = threading.Lock()
         self._shared_socket: Optional[socket.socket] = None
         self._keepalive_stop = threading.Event()
@@ -201,6 +264,7 @@ class HolePunchManager:
         self._inboxes_lock = threading.Lock()
         self._logged_probes: set[str] = set()
         self._connected_endpoints: Dict[str, Tuple[str, int]] = {}
+        self._sessions: Dict[Tuple[str, int], UdpSession] = {}
         self.on_data_packet = None
 
     def set_socket(self, sock: socket.socket,
@@ -225,7 +289,7 @@ class HolePunchManager:
 
     def _receive_loop(self) -> None:
         """Luôn đọc UDP để tránh đầy hàng đợi và trả ACK cả lúc chưa punch."""
-        ack = ACK_PREFIX + self.my_peer_id.encode("utf-8")
+        ack = build_punch_packet(ACK_PREFIX, self.my_peer_id, self.udp_pubkey)
         while not self._keepalive_stop.is_set():
             sock = self._shared_socket
             if sock is None:
@@ -239,24 +303,17 @@ class HolePunchManager:
                     logger.warning(f"[HolePunchManager {self.my_peer_id}] Socket UDP đã đóng")
                 return
 
-            is_probe = data.startswith(PROBE_PREFIX)
-            if is_probe:
-                peer_bytes = data[len(PROBE_PREFIX):]
-            elif data.startswith(ACK_PREFIX):
-                peer_bytes = data[len(ACK_PREFIX):]
-            else:
+            if not (data.startswith(PROBE_PREFIX) or data.startswith(ACK_PREFIX)):
                 if self.on_data_packet is not None:
                     try:
                         self.on_data_packet(data, addr)
                     except Exception as e:
                         logger.warning(f"[HolePunchManager] Gói dữ liệu UDP lỗi: {e}")
                 continue  # phản hồi STUN hoặc gói dữ liệu
-            if not (1 <= len(peer_bytes) <= 64 and all(
-                48 <= b <= 57 or 65 <= b <= 90 or 97 <= b <= 122 or b in (45, 95)
-                for b in peer_bytes
-            )):
-                continue
-            peer_id = peer_bytes.decode("ascii")
+            parsed = parse_punch_packet(data)
+            if parsed is None:
+                continue  # gói đục lỗ kiểu cũ (không có pubkey) hoặc sai định dạng
+            is_probe, peer_id, _ = parsed
 
             if is_probe:
                 if peer_id not in self._logged_probes and len(self._logged_probes) < 64:
@@ -310,7 +367,26 @@ class HolePunchManager:
 
     def has_endpoint(self, addr: Tuple[str, int]) -> bool:
         with self._inboxes_lock:
-            return addr in self._connected_endpoints.values()
+            return addr in self._sessions
+
+    def get_session(self, addr: Tuple[str, int]) -> Optional[UdpSession]:
+        """Khóa phiên UDP với địa chỉ này; None nếu chưa đục lỗ thành công."""
+        with self._inboxes_lock:
+            return self._sessions.get(addr)
+
+    def _store_session(self, peer_id: str, addr: Tuple[str, int], peer_pubkey: str) -> bool:
+        try:
+            session = UdpSession(self._udp_private, peer_pubkey, peer_id)
+        except ValueError as e:
+            logger.warning(f"[HolePunchManager {self.my_peer_id}] Khóa UDP của {peer_id} không hợp lệ: {e}")
+            return False
+        with self._inboxes_lock:
+            old_addr = self._connected_endpoints.get(peer_id)
+            if old_addr is not None and old_addr != addr:
+                self._sessions.pop(old_addr, None)
+            self._connected_endpoints[peer_id] = addr
+            self._sessions[addr] = session
+        return True
 
     def handle_punch_signal(self, signal_msg: Dict[str, Any],
                             connect_tcp_callback=None) -> Dict[str, Any]:
@@ -356,10 +432,12 @@ class HolePunchManager:
                     if inbox is not None:
                         with self._inboxes_lock:
                             self._inboxes.pop(remote_peer_id, None)
+            if success:
+                success = bool(self.puncher.last_target_addr and self.puncher.last_peer_pubkey
+                               and self._store_session(remote_peer_id,
+                                                       self.puncher.last_target_addr,
+                                                       self.puncher.last_peer_pubkey))
             result["udp_success"] = success
-            if success and self.puncher.last_target_addr:
-                with self._inboxes_lock:
-                    self._connected_endpoints[remote_peer_id] = self.puncher.last_target_addr
             if udp_sock and udp_sock is not self._shared_socket:
                 try:
                     udp_sock.close()

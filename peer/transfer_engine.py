@@ -24,6 +24,7 @@ from .stats import RateMeter
 from nat.stun_client import STUNClient, NATInfo, NATType
 from nat.relay import open_relay
 from protocol.auth import connect_tracker
+from protocol.secure import SecureChannel, new_keypair
 
 FAILED_PEER_COOLDOWN = 120.0
 MAX_BAD_DATA_STRIKES = 4
@@ -343,30 +344,34 @@ class TransferEngine:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(5.0)
             sock.connect((ip, port))
-
-            hs_msg = create_handshake_msg(self.info_hash, self.peer_id)
-            if not send_msg(sock, hs_msg):
+            secure = self._handshake_existing_socket(sock)
+            if secure is None:
                 sock.close()
-                return None
-
-            resp = recv_msg(sock)
-            if resp and resp.get("type") == MessageType.HANDSHAKE_RESPONSE.value:
-                if resp.get("info_hash") == self.info_hash:
-                    return sock
-            sock.close()
-            return None
+            return secure
         except Exception:
             if sock is not None:
                 sock.close()
             return None
 
-    def _handshake_existing_socket(self, sock: socket.socket) -> bool:
-        if not send_msg(sock, create_handshake_msg(self.info_hash, self.peer_id)):
-            return False
+    def _handshake_existing_socket(self, sock: socket.socket) -> Optional[SecureChannel]:
+        """HANDSHAKE + trao đổi khóa trên socket direct hoặc relay.
+
+        Trả về kênh đã mã hóa, hoặc None nếu bắt tay thất bại hay máy kia không gửi pubkey.
+        """
+        private_key, my_pubkey = new_keypair()
+        if not send_msg(sock, create_handshake_msg(self.info_hash, self.peer_id, my_pubkey)):
+            return None
         response = recv_msg(sock)
-        return (isinstance(response, dict)
+        if not (isinstance(response, dict)
                 and response.get("type") == MessageType.HANDSHAKE_RESPONSE.value
-                and response.get("info_hash") == self.info_hash)
+                and response.get("info_hash") == self.info_hash):
+            return None
+        try:
+            return SecureChannel(sock, private_key, response.get("pubkey"),
+                                 self.info_hash, is_initiator=True)
+        except ValueError as exc:
+            print(f"[TransferEngine {self.peer_id}] Không lập được kênh mã hóa: {exc}")
+            return None
 
     def _download_tcp_session(self, sock: socket.socket, peer_id: str, path: str) -> bool:
         """Tải các mảnh peer có qua một socket direct hoặc relay."""
@@ -631,9 +636,11 @@ class TransferEngine:
                     if not self.is_running:
                         sock.close()
                         return
-                    if not self._handshake_existing_socket(sock):
+                    secure = self._handshake_existing_socket(sock)
+                    if secure is None:
                         sock.close()
                         raise ConnectionError("Handshake qua relay thất bại")
+                    sock = secure
                     if self._download_tcp_session(sock, peer_id, "RELAY"):
                         return
                 except (OSError, ConnectionError, PermissionError) as exc:

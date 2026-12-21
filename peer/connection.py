@@ -15,6 +15,7 @@ from protocol.messages import (
     recv_msg,
     send_msg,
 )
+from protocol.secure import SecureChannel, new_keypair
 
 
 class PeerConnection:
@@ -56,7 +57,9 @@ class PeerConnection:
             sock.settimeout(timeout)
             sock.connect((self.ip, self.port))
 
-            if not self.send(create_handshake_msg(self.info_hash, self.local_peer_id), sock):
+            private_key, my_pubkey = new_keypair()
+            if not self.send(create_handshake_msg(self.info_hash, self.local_peer_id, my_pubkey),
+                             sock):
                 raise ConnectionError("Không gửi được HANDSHAKE")
 
             response = recv_msg(sock)
@@ -66,6 +69,10 @@ class PeerConnection:
                 or response.get("info_hash") != self.info_hash
             ):
                 raise ConnectionError("HANDSHAKE_RESPONSE không hợp lệ")
+
+            # Từ đây mọi thông điệp (kể cả BITFIELD) đều được mã hóa.
+            sock = SecureChannel(sock, private_key, response.get("pubkey"),
+                                 self.info_hash, is_initiator=True)
 
             bitfield_msg = recv_msg(sock)
             if not bitfield_msg or bitfield_msg.get("type") != MessageType.BITFIELD.value:

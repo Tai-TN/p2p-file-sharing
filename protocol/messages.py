@@ -54,6 +54,9 @@ def recv_exact(sock, num_bytes: int) -> bytes:
     return bytes(buf)
 
 def send_msg(sock, payload: Dict[str, Any]) -> bool:
+    # Kênh đã mã hóa (protocol/secure.py) tự đóng khung và mã hóa.
+    if getattr(type(sock), "IS_SECURE_CHANNEL", False):
+        return sock.send_msg(payload)
     raw_json = json.dumps(payload).encode('utf-8')
     if not 0 < len(raw_json) <= 2 * 1024 * 1024:
         raise ValueError("Message vượt giới hạn 2 MiB")
@@ -66,6 +69,8 @@ def recv_msg(sock) -> Dict[str, Any]:
     """
     Nhận 1 thông điệp JSON hoàn chỉnh từ socket bằng quy tắc Length-prefix framing.
     """
+    if getattr(type(sock), "IS_SECURE_CHANNEL", False):
+        return sock.recv_msg()
     length_prefix = recv_exact(sock, 4)
     msg_len = struct.unpack(">I", length_prefix)[0]
     if not 0 < msg_len <= 2 * 1024 * 1024:
@@ -119,12 +124,16 @@ def create_get_peers_msg(info_hash: str, peer_id: str) -> Dict[str, Any]:
         "peer_id": peer_id
     }
 
-def create_handshake_msg(info_hash: str, peer_id: str) -> Dict[str, Any]:
-    return {
+def create_handshake_msg(info_hash: str, peer_id: str, pubkey: str = "") -> Dict[str, Any]:
+    """pubkey: khóa công khai X25519 (base64) để hai peer thỏa thuận khóa mã hóa."""
+    msg = {
         "type": MessageType.HANDSHAKE.value,
         "info_hash": info_hash,
         "peer_id": peer_id
     }
+    if pubkey:
+        msg["pubkey"] = pubkey
+    return msg
 
 def create_bitfield_msg(bitfield: list) -> Dict[str, Any]:
     """

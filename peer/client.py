@@ -316,7 +316,8 @@ class P2PClient:
                     sock.close()
                     return
                 print(f"[P2PClient {self.peer_id}] RELAY tới {msg.get('peer_id')} sẵn sàng")
-                self.node.serve_socket(sock, (self.tracker_host, self.tracker_port))
+                self.node.serve_socket(sock, (self.tracker_host, self.tracker_port),
+                                       via_relay=True)
             except Exception as exc:
                 if not self._stopping.is_set():
                     print(f"[P2PClient {self.peer_id}] Không vào được relay: {exc}")
