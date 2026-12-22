@@ -8,7 +8,7 @@ from typing import Callable, Dict, List, Optional
 
 from protocol.auth import connect_tracker
 from protocol.messages import MessageType, create_get_peers_msg, recv_msg, send_msg
-from storage.metainfo import create_metainfo, save_metainfo, load_metainfo
+from storage.metainfo import create_metainfo, save_metainfo, load_metainfo, validate_metainfo
 from storage.piece_manager import PieceManager
 from peer.peer_node import PeerNode
 from peer.transfer_engine import TransferEngine
@@ -380,7 +380,7 @@ class P2PClient:
     def share_file(self, source_file: str, meta_output_path: str,
                    progress_cb: Optional[Callable[[str, int, int], None]] = None) -> str:
         """
-        Chia sẻ một file sẵn có lên mạng P2P và tự tạo ``.meta.json`` nếu chưa tồn tại.
+        Chia sẻ một file (hoặc cả thư mục) sẵn có lên mạng P2P và tự tạo ``.meta.json`` nếu chưa tồn tại.
 
         Khi vừa tạo mới ``.meta.json``, file nguồn đã được băm SHA-256 đầy đủ nên
         bỏ qua bước kiểm tra lặp lại; khi dùng lại ``.meta.json`` có sẵn vẫn xác minh
@@ -487,6 +487,11 @@ class P2PClient:
 
         os.makedirs(download_dir, exist_ok=True)
         download_path = os.path.join(download_dir, file_name)
+        is_folder = "files" in meta["info"]
+        if is_folder and os.path.isfile(download_path):
+            raise ValueError(f"Đã có một tệp tên '{file_name}' ở nơi lưu, không tạo được thư mục cùng tên.")
+        if not is_folder and os.path.isdir(download_path):
+            raise ValueError(f"Đã có một thư mục tên '{file_name}' ở nơi lưu.")
 
         pm = PieceManager(download_path, meta)
 
@@ -641,12 +646,14 @@ class P2PClient:
             pass
 
         if delete_file and task["type"] == "Download" and not task["pm"].is_complete():
-            for path in (task["file_path"], task["file_path"] + ".progress.json"):
-                try:
-                    if os.path.exists(path):
-                        os.remove(path)
-                except OSError:
-                    pass
+            # Chỉ xóa đúng các tệp có trong meta (với thư mục: cả thư mục con đã rỗng).
+            task["pm"].delete_data()
+            progress_path = task["file_path"] + ".progress.json"
+            try:
+                if os.path.exists(progress_path):
+                    os.remove(progress_path)
+            except OSError:
+                pass
         print(f"[P2PClient] Đã gỡ: {task['name']}")
         return True
 
@@ -668,6 +675,7 @@ class P2PClient:
     def preview_meta(self, meta_file_path: str, download_dir: str) -> Dict:
         """Đọc file .meta.json và cho biết thông tin file, số peer đang có, tiến độ tải dở (nếu có)."""
         meta = load_metainfo(meta_file_path)
+        validate_metainfo(meta)  # Từ chối meta có đường dẫn nguy hiểm ngay ở bước xem trước.
         info = meta["info"]
         info_hash = meta["info_hash"]
 
@@ -696,6 +704,8 @@ class P2PClient:
             "file_size": info["file_size"],
             "piece_length": info["piece_length"],
             "num_pieces": len(info["pieces"]),
+            "is_folder": "files" in info,
+            "file_count": len(info["files"]) if "files" in info else 1,
             "tracker": meta.get("tracker", ""),
             "tracker_ok": peers is not None,
             "peer_count": len(peers) if peers is not None else 0,
@@ -758,6 +768,8 @@ class P2PClient:
                 "file_path": task.get("file_path"),
                 "meta_path": task.get("meta_path"),
                 "file_size": pm.file_size,
+                "is_folder": pm.is_multi_file,
+                "file_count": pm.file_count,
                 "num_pieces": pm.num_pieces,
                 "have_pieces": pm.completed_pieces_count(),
                 "progress": round(pm.progress_percentage(), 1),

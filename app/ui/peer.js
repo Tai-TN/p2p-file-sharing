@@ -150,9 +150,9 @@ function renderFiles(st) {
     <div class="tr head files-grid"><span>Tên file</span><span>Trạng thái</span><span>Tiến độ</span><span>Tốc độ</span></div>
     ${tasks.map((t) => `
       <div class="tr clickable files-grid ${t.info_hash === ui.selected ? "selected" : ""}" data-select="${t.info_hash}">
-        <span class="row-flex ellipsis" title="${esc(t.name)}">${icon("file")}<span class="ellipsis">${esc(t.name)}</span></span>
+        <span class="row-flex ellipsis" title="${esc(t.name)}">${icon(t.is_folder ? "folder" : "file")}<span class="ellipsis">${esc(t.name)}</span></span>
         <span>${taskPill(t)}</span>
-        <span><div class="bar ${barClass(t)}"><div style="width:${t.progress}%"></div></div><span class="tiny sec">${t.progress}% · ${fmtBytes(t.file_size)}</span></span>
+        <span><div class="bar ${barClass(t)}"><div style="width:${t.progress}%"></div></div><span class="tiny sec">${t.progress}% · ${sizeLabel(t)}</span></span>
         <span>${taskSpeed(t)}</span>
       </div>`).join("")}
   </div>`);
@@ -203,7 +203,7 @@ function renderDetail(t) {
     title = `${icon("upload")}<span>Đang chia sẻ: ${esc(t.name)}</span>`;
     buttons = `<button class="btn sm" data-act="copy" data-text="${esc(t.meta_path)}">${icon("copy")}Sao chép đường dẫn .meta.json</button>${commonBtns}`;
     stats = [
-      ["Dung lượng", fmtBytes(t.file_size)],
+      ["Dung lượng", sizeLabel(t)],
       ["Đã gửi đi", fmtBytes(t.uploaded_bytes)],
       ["Tốc độ gửi", fmtRate(t.upload_rate)],
       ["Peer đang tải", String(t.upload_peers.length)],
@@ -216,7 +216,7 @@ function renderDetail(t) {
     stats = [
       ["Tiến độ", `${t.progress}%`],
       ["Số mảnh", `${t.have_pieces} / ${t.num_pieces}`],
-      ["Dung lượng", fmtBytes(t.file_size)],
+      ["Dung lượng", sizeLabel(t)],
       ["Lưu tại", dir, dir],
     ];
     body += `<div class="notice red mt">${icon("alert")}<span>${esc(t.error || t.status)}</span></div>`;
@@ -292,6 +292,11 @@ async function removeTask(hash) {
 
 /* ── Chia sẻ file ───────────────────────────── */
 
+/* Dung lượng kèm số tệp khi là thư mục: "85 MB · 12 tệp". */
+function sizeLabel(x) {
+  return fmtBytes(x.file_size ?? x.size) + (x.is_folder ? ` · ${x.file_count} tệp` : "");
+}
+
 async function startShare(path) {
   if (!path) return;
   const r = await api("share", path);
@@ -306,7 +311,7 @@ function renderJobs(st) {
       const pct = j.total ? Math.round((j.done / j.total) * 100) : 0;
       const label = j.stage === "verify" ? "Đang kiểm tra file nguồn (SHA-256)…" : "Đang tính SHA-256 từng mảnh…";
       return `<div class="card">
-        <div class="card-head"><div class="card-title">${icon("file")}<span>${esc(j.name)}</span><span class="muted small">· ${fmtBytes(j.size)}</span></div></div>
+        <div class="card-head"><div class="card-title">${icon(j.is_folder ? "folder" : "file")}<span>${esc(j.name)}</span><span class="muted small">· ${sizeLabel(j)}</span></div></div>
         <div class="kv"><span>Kích thước mảnh</span><span>512 KB${j.total ? ` → ${j.total} mảnh` : ""}</span></div>
         <div class="small sec mt">${label}</div>
         <div class="bar" style="margin-top:4px"><div style="width:${pct}%"></div></div>
@@ -366,9 +371,9 @@ function renderPreview() {
     : `<span class="muted">không rõ</span>`;
 
   box.innerHTML = `<div class="card">
-    <div class="card-head"><div class="card-title">${icon("file")}<span>${esc(p.name)}</span></div></div>
+    <div class="card-head"><div class="card-title">${icon(p.is_folder ? "folder" : "file")}<span>${esc(p.name)}</span></div></div>
     <div class="kv">
-      <span>Dung lượng</span><span>${fmtBytes(p.file_size)} · ${p.num_pieces} mảnh × ${fmtBytes(p.piece_length)}</span>
+      <span>Dung lượng</span><span>${sizeLabel(p)} · ${p.num_pieces} mảnh × ${fmtBytes(p.piece_length)}</span>
       <span>Tracker</span><span>${esc(p.tracker || "—")}</span>
       <span>Mã file</span><span class="mono tiny" title="${esc(p.info_hash)}">${esc(p.info_hash.slice(0, 16))}…</span>
       <span>Peer đang có</span><span>${peers}</span>
@@ -565,6 +570,7 @@ document.addEventListener("click", async (e) => {
 });
 
 $("#btn-pick-share").addEventListener("click", async () => startShare(await api("pick_file")));
+$("#btn-pick-share-folder").addEventListener("click", async () => startShare(await api("pick_folder")));
 $("#btn-pick-meta").addEventListener("click", async () => {
   const path = await api("pick_meta_file");
   if (path) loadPreview(path);

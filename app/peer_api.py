@@ -17,7 +17,8 @@ from typing import Any, Dict, List, Optional
 from app.config import AppConfig
 from app.log_buffer import LogBuffer
 from peer.client import P2PClient, STATE_PAUSED, check_tracker
-from storage.metainfo import load_metainfo
+from storage.metainfo import collect_files, load_metainfo, path_total_size
+from storage.safe_path import UnsafeMetaError
 
 try:  # pywebview chỉ cần khi chạy app thật; test có thể import module này mà không cần nó.
     import webview
@@ -178,20 +179,31 @@ class PeerApi:
     def share(self, path: str) -> Dict[str, Any]:
         if self._start_error:
             return _err(self._start_error)
-        if not path or not os.path.isfile(path):
-            return _err("Không tìm thấy file. Chọn lại file cần chia sẻ.")
-        if os.path.getsize(path) == 0:
+        if not path or not os.path.exists(path):
+            return _err("Không tìm thấy file hoặc thư mục. Chọn lại.")
+        path = os.path.normpath(path)
+        name = os.path.basename(path)
+        if os.path.isdir(path):
+            if not name:
+                return _err("Không chia sẻ được cả ổ đĩa. Hãy chọn một thư mục.")
+            if path_total_size(path) == 0:
+                return _err("Thư mục không có dữ liệu để chia sẻ.")
+        elif os.path.getsize(path) == 0:
             return _err("File rỗng, không có gì để chia sẻ.")
         os.makedirs(self._cfg["meta_dir"], exist_ok=True)
-        meta_path = os.path.join(self._cfg["meta_dir"], os.path.basename(path) + ".meta.json")
+        meta_path = os.path.join(self._cfg["meta_dir"], name + ".meta.json")
         job_id = self._start_share_job(path, meta_path)
         return _ok(job_id=job_id)
 
     def _start_share_job(self, path: str, meta_path: str) -> str:
         job_id = str(next(self._job_ids))
+        is_folder = os.path.isdir(path)
+        entries = collect_files(path) if is_folder else None
         job = {
-            "id": job_id, "path": os.path.abspath(path), "name": os.path.basename(path),
-            "size": os.path.getsize(path), "meta_path": meta_path,
+            "id": job_id, "path": os.path.abspath(path), "name": os.path.basename(os.path.normpath(path)),
+            "size": sum(e[1] for e in entries) if is_folder else os.path.getsize(path),
+            "is_folder": is_folder, "file_count": len(entries) if is_folder else 1,
+            "meta_path": meta_path,
             "stage": "hash", "done": 0, "total": 0,
             "state": "running", "error": None, "info_hash": None, "finished_at": 0.0,
         }
@@ -214,13 +226,19 @@ class PeerApi:
             if os.path.exists(meta_path):
                 try:
                     old = load_metainfo(meta_path)
-                    if old["info"]["file_size"] != os.path.getsize(path):
+                    if (old["info"]["file_size"] != path_total_size(path)
+                            or ("files" in old["info"]) != os.path.isdir(path)):
                         os.remove(meta_path)
                 except Exception:
                     os.remove(meta_path)
+            had_meta = os.path.exists(meta_path)
             try:
                 info_hash = self._client.share_file(path, meta_path, progress_cb=progress)
+            except UnsafeMetaError as e:
+                raise ValueError(f"Có tên tệp không dùng được trên mọi máy: {e}") from e
             except ValueError:
+                if not had_meta:
+                    raise
                 # Metadata cũ cùng kích thước nhưng nội dung khác → băm lại một lần.
                 os.remove(meta_path)
                 info_hash = self._client.share_file(path, meta_path, progress_cb=progress)
@@ -240,6 +258,8 @@ class PeerApi:
             return _err("Không tìm thấy file .meta.json.")
         try:
             info = self._client.preview_meta(meta_path, download_dir or self._cfg["download_dir"])
+        except UnsafeMetaError as e:
+            return _err(f"File .meta.json không an toàn, đã từ chối: {e}")
         except (ValueError, KeyError, TypeError):
             return _err("File này không phải .meta.json hợp lệ.")
         except OSError as e:
