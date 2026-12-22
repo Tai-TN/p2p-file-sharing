@@ -179,7 +179,7 @@ function renderDetail(t) {
       ["Còn lại", eta],
       ["Lưu tại", dir, dir],
     ];
-    if (t.path) body += `<div class="small sec mt row-flex">Kết nối: ${pathBadge(t.path)}</div>`;
+    if (t.path) body += `<div class="small sec mt row-flex">Kết nối: ${pathBadge(t.path, t.encrypted)}</div>`;
     body += t.download_peers.length
       ? peerTable(`Đang tải từ ${t.download_peers.length} peer`,
         ["Peer", "Có mảnh", "Tốc độ", "Đã nhận"],
@@ -237,7 +237,7 @@ function renderDetail(t) {
           fmtRate(p.rate),
           fmtBytes(p.sent),
           `<span class="pill ${color}">${label}</span>`,
-          pathBadge(p.path),
+          pathBadge(p.path, p.encrypted),
         ];
       }), "peers-grid5");
   } else if (t.state === "seeding") {
@@ -262,9 +262,13 @@ function peerTable(caption, headers, rows, grid = "peers-grid") {
 // Đường truyền của kết nối; mọi đường (TCP, relay, UDP) đều mã hóa X25519 + AES-256-GCM.
 const PATH_LABELS = { DIRECT_TCP: "TCP", RELAY: "Relay", DIRECT_UDP: "UDP" };
 
-function pathBadge(path) {
+function pathBadge(path, encrypted) {
   if (!path) return `<span class="muted">—</span>`;
-  return `<span class="pill green path" title="Đã mã hóa: X25519 + AES-256-GCM">${icon("lock")}${esc(PATH_LABELS[path] || path)} · đã mã hóa</span>`;
+  const label = esc(PATH_LABELS[path] || path);
+  // Chỉ hiện ổ khóa khi backend xác nhận đã nhận dữ liệu qua kênh mã hóa,
+  // không suy ra từ tên đường truyền.
+  if (!encrypted) return `<span class="pill gray path">${label} · đang kết nối</span>`;
+  return `<span class="pill green path" title="Đã mã hóa: X25519 + AES-256-GCM">${icon("lock")}${label} · đã mã hóa</span>`;
 }
 
 async function removeTask(hash) {

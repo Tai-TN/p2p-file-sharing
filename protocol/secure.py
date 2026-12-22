@@ -13,7 +13,9 @@ Luồng sử dụng (xem tài liệu thiết kế, mục 4):
      tự mã hóa/giải mã khi được truyền SecureChannel thay cho socket thô.
 
 Khung tin sau khi mã hóa:
-    [4 byte độ dài = n + 16, big-endian] [n byte JSON đã mã hóa] [16 byte thẻ xác thực]
+    [4 byte độ dài = n + 16, big-endian] [n byte nội dung đã mã hóa] [16 byte thẻ xác thực]
+  - Nội dung trước khi mã hóa có đúng định dạng của kênh bản rõ: JSON, hoặc PIECE nhị
+    phân [0x01][4 byte piece_index][dữ liệu] (protocol/messages.py, encode_message_body).
   - 4 byte độ dài là dữ liệu liên kết (AAD): sửa độ dài cũng bị phát hiện.
   - Nonce 12 byte = 4 byte 0 + bộ đếm 8 byte của chiều gửi; không gửi kèm.
   - Mỗi chiều dùng một khóa riêng nên không bao giờ trùng cặp (khóa, nonce).
@@ -22,7 +24,6 @@ Cần cài: pip install cryptography
 """
 
 import base64
-import json
 import struct
 import threading
 from typing import Any, Dict, Tuple
@@ -33,9 +34,9 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from .messages import recv_exact
+from .messages import MAX_MESSAGE_BYTES, decode_message_body, encode_message_body, recv_exact
 
-MAX_PLAINTEXT = 2 * 1024 * 1024          # cùng giới hạn với send_msg/recv_msg
+MAX_PLAINTEXT = MAX_MESSAGE_BYTES        # cùng giới hạn với send_msg/recv_msg
 TAG_SIZE = 16
 PUBKEY_SIZE = 32
 PROTOCOL_LABEL = b"pbl4-p2p secure channel v1"
@@ -109,9 +110,7 @@ class SecureChannel:
         return b"\x00\x00\x00\x00" + struct.pack(">Q", counter)
 
     def send_msg(self, payload: Dict[str, Any]) -> bool:
-        plaintext = json.dumps(payload).encode("utf-8")
-        if not 0 < len(plaintext) <= MAX_PLAINTEXT:
-            raise ValueError("Message vượt giới hạn 2 MiB")
+        plaintext = encode_message_body(payload)  # JSON hoặc PIECE nhị phân, như bản rõ
         with self._send_lock:
             header = struct.pack(">I", len(plaintext) + TAG_SIZE)
             ciphertext = self._send_aead.encrypt(self._nonce(self._send_counter), plaintext, header)
@@ -130,13 +129,7 @@ class SecureChannel:
         except InvalidTag as exc:
             raise ValueError("Dữ liệu bị sửa, bị phát lại hoặc sai khóa") from exc
         self._recv_counter += 1
-        try:
-            message = json.loads(plaintext.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError("JSON không hợp lệ") from exc
-        if not isinstance(message, dict):
-            raise ValueError("Thông điệp JSON phải là object")
-        return message
+        return decode_message_body(plaintext)
 
     def __getattr__(self, name):
         # Chỉ được gọi khi thuộc tính không có trên SecureChannel.
@@ -147,12 +140,20 @@ class SecureChannel:
 
 # ----------------------------------------------------------------------------- UDP
 # Đường UDP (nat/udp_transfer.py) không có HANDSHAKE và gói tin có thể mất, trùng,
-# đến sai thứ tự, nên không đếm nonce như TCP được. Xem tài liệu thiết kế, mục 5.
+# đến sai thứ tự. Xem tài liệu thiết kế, mục 5.
+#
+# Gói UDP sau khi mã hóa:
+#     [phần đầu 21 byte, để rõ, làm AAD] [bộ đếm 8 byte] [nội dung đã mã hóa] [thẻ 16 byte]
+# Nonce GCM 12 byte = 4 byte 0 + bộ đếm 8 byte. Mỗi chiều có khóa riêng và bộ đếm riêng
+# tăng dần, nên mỗi gói (kể cả gói gửi lại, gói SACK lặp) luôn có nonce mới. Bên nhận
+# chống phát lại bằng cửa sổ trượt giống DTLS/IPsec (RFC 6347 mục 4.1.2.6, RFC 4303 mục 3.4.3).
 
 UDP_SALT = b"P2PShare-UDP-v1"
 UDP_LABEL = b"pbl4-p2p udp session v1"
 UDP_HEADER_SIZE = 21          # "!4sB8sII": magic, loại gói, nonce yêu cầu, số mảnh, số gói
-MAX_UDP_SEQ = (1 << 24) - 1   # nonce chỉ chứa 3 byte cuối của số gói
+UDP_COUNTER_SIZE = 8
+UDP_OVERHEAD = UDP_COUNTER_SIZE + TAG_SIZE   # số byte mã hóa thêm vào mỗi gói
+UDP_REPLAY_WINDOW = 1024      # nhớ 1024 bộ đếm gần nhất để loại gói phát lại
 
 
 class UdpSession:
@@ -161,13 +162,11 @@ class UdpSession:
     - Không có bên chủ động: máy có public key nhỏ hơn (so theo byte) dùng nửa đầu
       kết quả HKDF làm khóa gửi, máy kia dùng nửa sau. Hai bên tự tính ra, không
       cần trao đổi thêm.
-    - Nonce GCM 12 byte = nonce yêu cầu (8 byte) ‖ loại gói (1 byte) ‖ 3 byte cuối
-      của số gói, ghép từ phần đầu gói; không gửi kèm. Có loại gói trong nonce nên
-      REQUEST và ACK (cùng chiều, cùng số gói 0) không bao giờ trùng nonce.
+    - Nonce = 4 byte 0 + bộ đếm 8 byte của chiều gửi, gửi kèm ngay sau phần đầu gói.
+      Bộ đếm không phụ thuộc định dạng gói, nên đúng với mọi loại gói (REQUEST, DATA,
+      ACK, NAK, SACK) dù giao thức truyền thay đổi.
     - Phần đầu 21 byte để rõ và làm AAD: sửa bất kỳ byte nào cũng bị phát hiện.
-    - Mỗi cặp (khóa, nonce) luôn đi với cùng một nội dung (REQUEST luôn mang cùng
-      info_hash, DATA số k luôn là cùng một đoạn, ACK/NAK luôn rỗng), nên gửi lại gói
-      chỉ tạo ra đúng bản mã cũ.
+    - Bên nhận loại gói có bộ đếm đã thấy hoặc cũ hơn cửa sổ 1024 gói (chống phát lại).
     """
 
     def __init__(self, private_key: X25519PrivateKey, peer_pubkey_b64: Any,
@@ -189,6 +188,11 @@ class UdpSession:
         self.peer_pubkey = peer_raw
         self._send_aead = AESGCM(send_key)
         self._recv_aead = AESGCM(recv_key)
+        self._send_counter = 0
+        self._send_lock = threading.Lock()     # nhiều luồng upload/download cùng gửi
+        self._recv_lock = threading.Lock()
+        self._recv_highest = -1                # bộ đếm lớn nhất đã nhận hợp lệ
+        self._recv_window = 0                  # bit k = đã nhận (highest - k)
 
     @staticmethod
     def public_b64(private_key: X25519PrivateKey) -> str:
@@ -196,22 +200,43 @@ class UdpSession:
         return base64.b64encode(_raw_public(private_key)).decode("ascii")
 
     @staticmethod
-    def _nonce(header: bytes) -> bytes:
-        if len(header) != UDP_HEADER_SIZE:
-            raise ValueError("Phần đầu gói UDP phải dài 21 byte")
-        if header[17] != 0:  # số gói >= 2^24: không ghép vào nonce được
-            raise ValueError("Số gói UDP vượt giới hạn")
-        return header[5:13] + header[4:5] + header[18:21]
+    def _nonce(counter_bytes: bytes) -> bytes:
+        return b"\x00\x00\x00\x00" + counter_bytes
 
     def seal(self, header: bytes, plaintext: bytes) -> bytes:
-        """Mã hóa nội dung gói; trả về bản mã + thẻ xác thực 16 byte (không gồm phần đầu)."""
-        return self._send_aead.encrypt(self._nonce(header), plaintext, header)
+        """Mã hóa nội dung gói; trả về bộ đếm + bản mã + thẻ (không gồm phần đầu)."""
+        if len(header) != UDP_HEADER_SIZE:
+            raise ValueError("Phần đầu gói UDP phải dài 21 byte")
+        with self._send_lock:
+            counter = self._send_counter
+            self._send_counter += 1
+        counter_bytes = counter.to_bytes(UDP_COUNTER_SIZE, "big")
+        return counter_bytes + self._send_aead.encrypt(self._nonce(counter_bytes), plaintext, header)
 
-    def open(self, header: bytes, ciphertext: bytes) -> bytes:
-        """Giải mã nội dung gói; ValueError nếu gói bị sửa, sai khóa hoặc sai định dạng."""
-        if len(ciphertext) < TAG_SIZE:
-            raise ValueError("Gói UDP thiếu thẻ xác thực")
-        try:
-            return self._recv_aead.decrypt(self._nonce(header), ciphertext, header)
-        except InvalidTag as exc:
-            raise ValueError("Gói UDP bị sửa hoặc sai khóa") from exc
+    def open(self, header: bytes, body: bytes) -> bytes:
+        """Giải mã nội dung gói; ValueError nếu gói bị sửa, sai khóa, phát lại hoặc sai định dạng."""
+        if len(header) != UDP_HEADER_SIZE:
+            raise ValueError("Phần đầu gói UDP phải dài 21 byte")
+        if len(body) < UDP_OVERHEAD:
+            raise ValueError("Gói UDP thiếu bộ đếm hoặc thẻ xác thực")
+        counter_bytes, ciphertext = body[:UDP_COUNTER_SIZE], body[UDP_COUNTER_SIZE:]
+        counter = int.from_bytes(counter_bytes, "big")
+        with self._recv_lock:
+            if counter <= self._recv_highest:
+                age = self._recv_highest - counter
+                if age >= UDP_REPLAY_WINDOW:
+                    raise ValueError("Gói UDP quá cũ (ngoài cửa sổ chống phát lại)")
+                if (self._recv_window >> age) & 1:
+                    raise ValueError("Gói UDP bị phát lại")
+            try:
+                plaintext = self._recv_aead.decrypt(self._nonce(counter_bytes), ciphertext, header)
+            except InvalidTag as exc:
+                raise ValueError("Gói UDP bị sửa hoặc sai khóa") from exc
+            # Chỉ cập nhật cửa sổ sau khi gói đã xác thực: gói giả không đẩy được cửa sổ.
+            if counter > self._recv_highest:
+                shift = counter - self._recv_highest
+                self._recv_window = ((self._recv_window << shift) | 1) & ((1 << UDP_REPLAY_WINDOW) - 1)
+                self._recv_highest = counter
+            else:
+                self._recv_window |= 1 << (self._recv_highest - counter)
+        return plaintext

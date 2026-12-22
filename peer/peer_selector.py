@@ -223,6 +223,21 @@ class PeerSelector:
                 and self._state_for(peer_id).retry_after <= timestamp
             ]
 
+    def release_request(self, peer_id: str) -> None:
+        """
+        Giải phóng một slot pending_requests mà không tính lỗi hay phạt tốc độ.
+
+        Args:
+            peer_id: Định danh peer cần hoàn trả slot đang giữ chỗ.
+
+        Returns:
+            None.
+        """
+        with self._lock:
+            state = self._states.get(peer_id)
+            if state is not None:
+                self._release_request(state)
+
     def get_peer_stats(self, peer_id: str) -> PeerState:
         """Trả về bản sao state để log, chẩn đoán và kiểm thử."""
         with self._lock:

@@ -8,6 +8,7 @@ from protocol.messages import (
     MessageType,
     send_msg,
     recv_msg,
+    enable_tcp_nodelay,
     create_bitfield_msg,
     create_piece_msg,
     create_choke_msg,
@@ -180,10 +181,21 @@ class PeerNode:
 
     def serve_socket(self, conn: socket.socket, addr: Tuple[str, int],
                      via_relay: bool = False) -> None:
-        """Phục vụ cả direct TCP inbound và socket đã ghép qua relay."""
+        """
+        Phục vụ một kết nối peer mới (direct TCP inbound hoặc socket đã ghép qua relay).
+
+        Args:
+            conn: Socket đã kết nối tới peer từ xa.
+            addr: Bộ (ip, port) dùng để ghi nhận thống kê peer.
+            via_relay: True nếu socket đi qua relay của tracker (chỉ để hiển thị đường truyền).
+
+        Returns:
+            None.
+        """
         if not self.is_running:
             conn.close()
             return
+        enable_tcp_nodelay(conn)
         thread = threading.Thread(target=self._handle_peer_connection,
                                   args=(conn, addr, via_relay), daemon=True)
         with self._sock_lock:
@@ -456,6 +468,8 @@ class PeerNode:
                 "sent": meter.total if meter else 0,
                 "choke_state": choke_state,
                 "path": info.get("path", "DIRECT_TCP"),
+                # Peer chỉ được ghi vào bảng này sau khi SecureChannel đã lập xong.
+                "encrypted": True,
             })
         result.sort(key=lambda p: (-p["rate"], p["peer_id"]))
         return result

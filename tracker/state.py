@@ -50,13 +50,22 @@ class TrackerState:
                       downloaded: int = 0, left: int = 0, event: str = "started",
                       udp_port: int = 0, public_ip: str = "", name: str = "") -> bool:
         """
-        Đăng ký hoặc cập nhật trạng thái hoạt động của 1 Peer trong Swarm.
+        Đăng ký hoặc cập nhật trạng thái hoạt động của một Peer trong Swarm.
 
-        Trường NAT:
-          udp_port:  UDP port đã NAT-map (từ STUN), dùng cho hole punch.
-          public_ip: Public IP từ STUN (hiện chỉ dùng cho UDP, không ghép với TCP port).
+        Args:
+            info_hash: Mã băm định danh file trong swarm.
+            peer_id: Định danh của peer.
+            ip: Địa chỉ IP TCP do peer quảng bá (fallback về IP nguồn socket).
+            port: Cổng TCP lắng nghe của peer.
+            downloaded: Số byte peer đã tải.
+            left: Số byte peer còn thiếu.
+            event: Trạng thái sự kiện (``started``, ``completed``, ``stopped``).
+            udp_port: Cổng UDP đã ánh xạ NAT (từ STUN) dùng cho hole punch.
+            public_ip: Public IP từ STUN để so sánh cùng/khác mạng NAT.
+            name: Tên file hiển thị cho giao diện quản trị.
 
-        Trả về False nếu peer bị admin chặn (không được đăng ký).
+        Returns:
+            ``False`` nếu peer bị admin chặn, ngược lại ``True``.
         """
         with self.lock:
             if peer_id in self.blocked_peer_ids or ip in self.blocked_ips:
@@ -90,6 +99,7 @@ class TrackerState:
                 "peer_id":   peer_id,
                 "ip":        advertised_ip,  # IP tốt nhất để peer khác kết nối
                 "lan_ip":    ip,             # IP LAN gốc — giữ lại để debug
+                "public_ip": public_ip,      # Public IP STUN để peer khác tránh thử LAN khác NAT
                 "port":      port,
                 "udp_port":  udp_port,       # UDP port cho hole punch (0 = chưa có)
                 "downloaded": downloaded,
@@ -106,7 +116,17 @@ class TrackerState:
             return True
 
     def get_peers(self, info_hash: str, exclude_peer_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Lấy danh sách các Peer đang online chia sẻ tập tin info_hash (loại trừ chính peer đang hỏi)."""
+        """
+        Lấy danh sách các Peer đang online chia sẻ tập tin ``info_hash``.
+
+        Args:
+            info_hash: Mã băm định danh file trong swarm.
+            exclude_peer_id: Định danh peer cần loại trừ (thường là chính peer đang hỏi).
+
+        Returns:
+            Danh sách dict thông tin peer gồm ``peer_id``, ``ip``, ``public_ip``,
+            ``port``, ``udp_port`` và ``left``.
+        """
         with self.lock:
             if info_hash not in self.swarms:
                 return []
@@ -127,11 +147,12 @@ class TrackerState:
                     continue
 
                 active_peers.append({
-                    "peer_id":  p_info["peer_id"],
-                    "ip":       p_info["ip"],
-                    "port":     p_info["port"],
-                    "udp_port": p_info.get("udp_port", 0),   # 0 = peer này chưa có STUN
-                    "left":     p_info.get("left", 0),
+                    "peer_id":   p_info["peer_id"],
+                    "ip":        p_info["ip"],
+                    "public_ip": p_info.get("public_ip", ""),
+                    "port":      p_info["port"],
+                    "udp_port":  p_info.get("udp_port", 0),   # 0 = peer này chưa có STUN
+                    "left":      p_info.get("left", 0),
                 })
 
             return active_peers

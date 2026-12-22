@@ -15,7 +15,7 @@ from peer.transfer_engine import TransferEngine
 from nat.stun_client import STUNClient, NATInfo, NATType
 from nat.signaling import TrackerSignalChannel
 from nat.hole_punch import HolePunchManager
-from nat.udp_transfer import MAX_WINDOW, MIN_WINDOW, UDPTransfer
+from nat.udp_transfer import MAX_WINDOW, MIN_WINDOW, UDPTransfer, WINDOW
 from nat.relay import join_relay
 
 
@@ -67,11 +67,31 @@ class P2PClient:
     def __init__(self, peer_id: Optional[str] = None, listen_port: int = 6881,
                  tracker_host: str = "127.0.0.1", tracker_port: int = 8000,
                  advertise_ip: Optional[str] = None, transport: str = "auto",
-                 udp_parallel: int = 4, udp_window: int = 48,
+                 udp_parallel: int = 4, udp_window: int = WINDOW,
                  regular_slots: int = 2, optimistic_slots: int = 1,
                  choking_interval: float = 20.0,
                  measurement_window: float = 30.0,
                  max_workers: int = 4):
+        """Khởi tạo cấu hình và các thành phần cốt lõi của P2PClient.
+
+        Args:
+            peer_id: Định danh peer (tự sinh nếu để trống).
+            listen_port: Cổng TCP/UDP lắng nghe cục bộ.
+            tracker_host: Địa chỉ Tracker.
+            tracker_port: Cổng Tracker.
+            advertise_ip: IPv4 công bố trực tiếp cho peer khác khi không dùng STUN.
+            transport: Chế độ truyền (``auto``, ``tcp`` hoặc ``udp``).
+            udp_parallel: Số mảnh UDP tải đồng thời (1–4).
+            udp_window: Giới hạn cửa sổ gói UDP mỗi mảnh (``MIN_WINDOW..MAX_WINDOW``).
+            regular_slots: Số slot unchoke thường xuyên.
+            optimistic_slots: Số slot unchoke lạc quan.
+            choking_interval: Chu kỳ cập nhật unchoke (giây).
+            measurement_window: Cửa sổ đo tốc độ peer (giây).
+            max_workers: Số luồng tải song song tối đa ở chế độ TCP.
+
+        Returns:
+            None.
+        """
         if transport not in ("auto", "tcp", "udp"):
             raise ValueError("transport phải là auto, tcp hoặc udp")
         if not isinstance(udp_parallel, int) or not 1 <= udp_parallel <= 4:
@@ -125,7 +145,15 @@ class P2PClient:
 
 
     def start(self) -> None:
-        """Mở cổng TCP, chạy STUN để lấy public endpoint, rồi bắt đầu lắng nghe."""
+        """
+        Mở cổng TCP, chạy STUN để xác định endpoint/loại NAT và mở kênh signaling.
+
+        Args:
+            Không có.
+
+        Returns:
+            None.
+        """
         self.node.start_listening()
         # Cổng 0 trong test chọn cổng TCP tự động; dùng cổng thực cho ANNOUNCE/STUN.
         if self.listen_port == 0 and self.node.server_socket is not None:
@@ -140,6 +168,12 @@ class P2PClient:
         try:
             stun = STUNClient(local_port=self.listen_port, timeout=3.0)
             udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            # Nâng bộ đệm UDP lên 4 MiB để hạn chế rớt gói khi cửa sổ gửi lớn.
+            for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+                try:
+                    udp_sock.setsockopt(socket.SOL_SOCKET, opt, 4 * 1024 * 1024)
+                except OSError:
+                    pass
             udp_sock.bind(("0.0.0.0", self.listen_port))
             self.nat_info = stun.get_public_endpoint(udp_sock)
             if self.nat_info:
@@ -149,6 +183,8 @@ class P2PClient:
                     mappings = {(c["ip"], c["port"]) for c in self.udp_candidates
                                 if c["type"] == "srflx"}
                     if len(mappings) > 1:
+                        # Nhiều ánh xạ srflx khác nhau theo STUN server chứng tỏ NAT đối xứng.
+                        self.nat_info.nat_type = NATType.SYMMETRIC
                         print(f"[P2PClient {self.peer_id}] Cảnh báo: NAT ánh xạ UDP "
                               "khác nhau theo máy STUN; đường trực tiếp có thể thất bại")
                 self._hole_punch_mgr.set_socket(udp_sock, stun.last_server)
@@ -251,8 +287,13 @@ class P2PClient:
 
     def _on_punch_signal(self, msg: dict) -> None:
         """
-        Callback khi Tracker gửi PUNCH_SIGNAL — có peer muốn hole punch tới mình.
-        Kích hoạt UDP hole punching và kết nối hai chiều trong background thread.
+        Xử lý tín hiệu ``PUNCH_SIGNAL`` từ Tracker bằng cách đục lỗ UDP trên luồng nền.
+
+        Args:
+            msg: Thông điệp tín hiệu chứa ``peer_id``, ``ip``, ``udp_port``, ``tcp_port``.
+
+        Returns:
+            None.
         """
         peer_id  = msg.get("peer_id", "?")
         ip       = msg.get("ip", "?")
@@ -263,7 +304,8 @@ class P2PClient:
             if peer_id in self._punch_active or now < self._next_punch_signal.get(peer_id, 0.0):
                 return
             self._punch_active.add(peer_id)
-            self._next_punch_signal[peer_id] = now + 30.0
+            # Đồng bộ cooldown với TransferEngine.PUNCH_RETRY_INTERVAL.
+            self._next_punch_signal[peer_id] = now + TransferEngine.PUNCH_RETRY_INTERVAL
         print(f"[P2PClient {self.peer_id}] PUNCH_SIGNAL: peer={peer_id} "
               f"UDP={ip}:{udp_port} TCP={tcp_port} → Bắt đầu đục lỗ...")
 
@@ -338,11 +380,19 @@ class P2PClient:
     def share_file(self, source_file: str, meta_output_path: str,
                    progress_cb: Optional[Callable[[str, int, int], None]] = None) -> str:
         """
-        Chia sẻ một file đã có sẵn trên máy lên mạng P2P. Tự tạo file .meta.json nếu chưa có (quá trình này tính SHA-256 từng mảnh — có thể mất vài phút với file lớn).
-        Trả về info_hash của file để theo dõi.
+        Chia sẻ một file sẵn có lên mạng P2P và tự tạo ``.meta.json`` nếu chưa tồn tại.
 
-        progress_cb(stage, done, total): stage là "hash" (tạo metadata) hoặc "verify"
-        (kiểm tra file nguồn); dùng để vẽ thanh tiến độ trên giao diện.
+        Khi vừa tạo mới ``.meta.json``, file nguồn đã được băm SHA-256 đầy đủ nên
+        bỏ qua bước kiểm tra lặp lại; khi dùng lại ``.meta.json`` có sẵn vẫn xác minh
+        toàn bộ mảnh trên đĩa.
+
+        Args:
+            source_file: Đường dẫn tới file nguồn cần chia sẻ.
+            meta_output_path: Đường dẫn lưu hoặc đọc file ``.meta.json``.
+            progress_cb: Hàm callback ``(stage, done, total)`` cho tiến độ ``hash`` / ``verify``.
+
+        Returns:
+            Chuỗi ``info_hash`` của file vừa đăng ký chia sẻ.
         """
         if not os.path.exists(source_file):
             raise FileNotFoundError(f"File không tồn tại: {source_file}")
@@ -352,9 +402,10 @@ class P2PClient:
                 return None
             return lambda done, total: progress_cb(stage, done, total)
 
-        # Tạo hoặc load metadata
+        # Tạo hoặc load metadata; ghi nhớ cờ tạo mới trước khi ghi file .meta.json.
         os.makedirs(os.path.dirname(os.path.abspath(meta_output_path)), exist_ok=True)
-        if not os.path.exists(meta_output_path):
+        created_meta = not os.path.exists(meta_output_path)
+        if created_meta:
             print(f"[P2PClient] Đang tạo metadata (tính SHA-256)...")
             meta = create_metainfo(
                 source_file,
@@ -376,9 +427,15 @@ class P2PClient:
 
         pm = PieceManager(source_file, meta)
 
-        # Kiểm tra tính toàn vẹn file nguồn
-        print(f"  Đang kiểm tra tính toàn vẹn file (SHA-256)...")
-        pm.verify_all_pieces(on_progress=stage_cb("verify"))
+        # File vừa được hash khi tạo metadata nên không cần đọc và hash lại lần hai.
+        if created_meta:
+            pm.mark_all_pieces_valid()
+            verify_cb = stage_cb("verify")
+            if verify_cb:
+                verify_cb(pm.num_pieces, pm.num_pieces)
+        else:
+            print(f"  Đang kiểm tra tính toàn vẹn file (SHA-256)...")
+            pm.verify_all_pieces(on_progress=stage_cb("verify"))
         if not pm.is_complete():
             raise ValueError("File nguồn không đầy đủ hoặc bị hỏng SHA-256!")
 
@@ -687,7 +744,7 @@ class P2PClient:
             else:
                 snap = {"download_rate": 0.0, "peers": [], "eta_seconds": None,
                         "blocked": False, "downloaded_bytes": 0,
-                        "path": None}
+                        "path": None, "encrypted": False}
             downloading = task["state"] == STATE_DOWNLOADING
             down_rate = snap["download_rate"] if downloading else 0.0
             total_down += down_rate
@@ -713,6 +770,8 @@ class P2PClient:
                 "upload_peers": self.node.snapshot_uploads(info_hash),
                 "blocked": snap.get("blocked", False),
                 "path": snap.get("path") if downloading else None,
+                # Chỉ True khi đã nhận dữ liệu thật qua kênh mã hóa trên đường hiện tại.
+                "encrypted": bool(snap.get("encrypted")) if downloading else False,
             })
 
         # Tracker được coi là "ok" nếu lần liên lạc gần nhất của bất kỳ engine nào thành công.

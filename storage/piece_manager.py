@@ -152,6 +152,20 @@ class PieceManager:
                 print(f"[Storage Error] Lỗi khi ghi piece {piece_index}: {e}")
                 return False
 
+    def mark_all_pieces_valid(self) -> None:
+        """
+        Đánh dấu toàn bộ mảnh trong bitfield là hợp lệ (chỉ dùng ngay sau khi vừa hash xong).
+
+        Args:
+            Không có.
+
+        Returns:
+            None.
+        """
+        # Chỉ dùng sau khi vừa tạo mới .meta.json từ chính file nguồn để tránh hash lại lần hai.
+        with self.file_lock:
+            self.bitfield = [True] * self.num_pieces
+
     def has_piece(self, piece_index: int) -> bool:
         if 0 <= piece_index < self.num_pieces:
             return self.bitfield[piece_index]

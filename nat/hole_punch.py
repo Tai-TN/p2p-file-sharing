@@ -256,6 +256,7 @@ class HolePunchManager:
         self.puncher = UDPHolePuncher(local_port=local_port, my_peer_id=my_peer_id,
                                       private_key=self._udp_private)
         self._socket_lock = threading.Lock()
+        self._punch_lock = threading.Lock()
         self._shared_socket: Optional[socket.socket] = None
         self._keepalive_stop = threading.Event()
         self._keepalive_thread: Optional[threading.Thread] = None
@@ -338,9 +339,21 @@ class HolePunchManager:
                             pass
 
     def _keepalive_loop(self, stun_server: Tuple[str, int]) -> None:
+        """Gửi gói STUN keepalive định kỳ để giữ ánh xạ UDP trên NAT.
+
+        Chỉ phân giải tên miền STUN một lần; chỉ thử phân giải lại nếu lần trước lỗi.
+
+        Args:
+            stun_server: Cặp ``(host, port)`` của máy chủ STUN.
+
+        Returns:
+            None.
+        """
+        server_addr: Optional[Tuple[str, int]] = None
         while not self._keepalive_stop.wait(15.0):
             try:
-                server_addr = (socket.gethostbyname(stun_server[0]), stun_server[1])
+                if server_addr is None:
+                    server_addr = (socket.gethostbyname(stun_server[0]), stun_server[1])
                 request = _build_binding_request(_build_transaction_id())
                 with self._socket_lock:
                     if self._shared_socket is None:
@@ -411,10 +424,12 @@ class HolePunchManager:
             "tcp_connected": False,
         }
 
-        # 1. Khởi chạy đục lỗ UDP trong luồng hoặc trực tiếp
+        # 1. Đục lỗ UDP: tuần tự hóa self.puncher bằng _punch_lock và không giữ _socket_lock khi chờ 5s.
         if remote_udp > 0:
-            with self._socket_lock:
-                inbox = queue.Queue(maxsize=128) if self._shared_socket else None
+            with self._punch_lock:
+                with self._socket_lock:
+                    has_shared = self._shared_socket is not None
+                inbox = queue.Queue(maxsize=128) if has_shared else None
                 if inbox is not None:
                     with self._inboxes_lock:
                         self._inboxes[remote_peer_id] = inbox
@@ -424,25 +439,31 @@ class HolePunchManager:
                         remote_ip=remote_ip,
                         remote_udp_port=remote_udp,
                         remote_peer_id=remote_peer_id,
-                    timeout=5.0,
-                    candidates=signal_msg.get("candidates", []),
+                        timeout=5.0,
+                        candidates=signal_msg.get("candidates", []),
                     )
+                    # Đọc trạng thái puncher trong _punch_lock: luồng đục lỗ khác có thể ghi đè.
+                    last_target = self.puncher.last_target_addr if success else None
+                    last_pubkey = self.puncher.last_peer_pubkey if success else None
                 finally:
                     self.puncher.incoming = None
                     if inbox is not None:
                         with self._inboxes_lock:
                             self._inboxes.pop(remote_peer_id, None)
             if success:
-                success = bool(self.puncher.last_target_addr and self.puncher.last_peer_pubkey
-                               and self._store_session(remote_peer_id,
-                                                       self.puncher.last_target_addr,
-                                                       self.puncher.last_peer_pubkey))
+                # Chỉ coi là thành công khi có khóa công khai hợp lệ: không lập đường UDP bản rõ.
+                # _store_session ghi cả _connected_endpoints và khóa phiên.
+                success = bool(last_target and last_pubkey
+                               and self._store_session(remote_peer_id, last_target, last_pubkey))
             result["udp_success"] = success
-            if udp_sock and udp_sock is not self._shared_socket:
-                try:
-                    udp_sock.close()
-                except Exception:
-                    pass
+            if udp_sock is not None:
+                with self._socket_lock:
+                    is_shared = udp_sock is self._shared_socket
+                if not is_shared:
+                    try:
+                        udp_sock.close()
+                    except Exception:
+                        pass
 
         # 2. Thử kết nối TCP tới đối phương (Reverse Connect / Simultaneous connect)
         if connect_tcp_callback and remote_tcp > 0:

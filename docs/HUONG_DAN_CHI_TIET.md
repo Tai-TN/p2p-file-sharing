@@ -2,13 +2,15 @@
 
 Tài liệu này giải thích chi tiết kiến trúc hệ thống, danh sách tất cả các hàm đã code, tham số đầu vào, kết quả đầu ra, luồng chạy thực tế và logic chi tiết từng dòng code của dự án chia sẻ file ngang hàng (P2P File Sharing).
 
-> Cập nhật: sơ đồ và phần mô tả bên dưới tập trung vào luồng TCP trực tiếp cũ.
-> Chế độ mặc định hiện là `auto`: thử TCP trực tiếp, UDP hole punching, rồi relay
-> TCP trên tracker. Hướng dẫn chạy trên VPS và giới hạn ở
-> [TRIEN_KHAI_VPS.md](TRIEN_KHAI_VPS.md).
-> Sau merge `main` vào `dev`, mỗi đường tải có bộ đo tốc độ peer riêng.
-> TCP trực tiếp và relay dùng `PeerConnection` cùng choking; UDP giữ tối đa
-> bốn yêu cầu mảnh song song và không dùng thông điệp choking.
+> Cập nhật: Chế độ mặc định hiện là `auto`: thử TCP trực tiếp (lọc IP private khi
+> khác `public_ip`), UDP hole punching (bỏ qua ngay sang relay khi phát hiện
+> Symmetric NAT, tối đa 20 giây), rồi relay TCP trên tracker. Hướng dẫn chạy trên
+> VPS và giới hạn ở [TRIEN_KHAI_VPS.md](TRIEN_KHAI_VPS.md).
+> TCP trực tiếp và relay dùng `PeerConnection` với **Binary `PIECE` framing**
+> (`0x01`, tương thích ngược JSON Base64), `TCP_NODELAY`, **pipelining tối đa
+> 4 request** và cơ chế choking. Đường UDP dùng giao thức `P2PF` (chunk 1200 B,
+> SACK 256-bit, Adaptive RTO, Fast Retransmit, AIMD + pacing, buffer 4 MiB,
+> cửa sổ 16–256 mặc định 64) và không dùng thông điệp choking.
 
 ---
 
@@ -37,9 +39,13 @@ File: [protocol/messages.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-shari
 
 ### 1.1. Các hàm xử lý Socket Framing
 
+- **`MAX_MESSAGE_BYTES = 2 * 1024 * 1024`** (2 MiB), **`BINARY_PIECE_TAG = 0x01`**, **`_BINARY_PIECE_HEADER = struct.Struct(">IBI")`**.
 - **`recv_exact(sock, num_bytes) -> bytes`**: Đọc đủ `num_bytes`; ném `EOFError` nếu socket đóng sớm.
-- **`send_msg(sock, payload: dict) -> bool`**: Đóng gói JSON với **4-byte length prefix**; ném exception khi gửi lỗi hoặc frame vượt 2 MiB.
-- **`recv_msg(sock) -> dict`**: Đọc length prefix, chặn frame quá 2 MiB và ném exception nếu EOF, timeout hoặc JSON sai.
+- **`enable_tcp_nodelay(sock)`**: Bật `TCP_NODELAY` trên socket peer và relay để giảm độ trễ gửi frame nhỏ (bỏ qua nếu socket không hỗ trợ).
+- **`send_msg(sock, payload: dict) -> bool`**:
+  - Với `PIECE` có `data` dạng `bytes`/`bytearray`: gửi frame nhị phân **`[4B length][0x01][4B piece_index][raw bytes]`**, giảm 25% băng thông so với Base64 và gửi tách header/payload để tránh copy thừa.
+  - Các thông điệp còn lại (bao gồm `PIECE` JSON cũ): đóng gói JSON UTF-8 với **4-byte length prefix**; kiểm tra `piece_index` và giới hạn `MAX_MESSAGE_BYTES`.
+- **`recv_msg(sock) -> dict`**: Đọc length prefix, chặn frame quá 2 MiB; nhận diện byte tag `0x01` để giải mã Binary `PIECE` (trả `data` dạng `bytes`) và vẫn tương thích ngược với `PIECE` JSON Base64 cũ. Ném exception nếu EOF, timeout, header hoặc JSON sai.
 
 ### 1.2. Danh sách Message Builders
 
@@ -58,6 +64,7 @@ File: [protocol/messages.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-shari
 
 - **`PieceManager.__init__()`**: Khởi tạo mảng `bitfield = [False] * num_pieces` và đối tượng khóa đa luồng `self.file_lock = threading.Lock()`.
 - **`_initialize_storage()`**: Tạo file trống và tiền phân bổ dung lượng (`truncate`). Khi tiếp tục tải, engine xác minh lại SHA-256 của từng mảnh trên đĩa.
+- **`mark_all_pieces_valid()`**: Đánh dấu toàn bộ bitfield hợp lệ không băm lại; chỉ dùng trong `P2PClient.share_file()` khi `.meta.json` vừa được tạo mới (tránh băm SHA-256 hai lần).
 - **`_get_piece_bounds(piece_index)`**: Tính vị trí byte `offset = piece_index * piece_length` trên đĩa.
 - **`read_piece(piece_index)`**: Kiểm tra mảnh đã có chưa, sau đó đọc dữ liệu từ đĩa bọc trong `with self.file_lock:`.
 - **`write_piece(piece_index, data)`**: Kiểm tra SHA-256 trước, ghi qua file handle dùng chung, `flush()` và cập nhật `bitfield[piece_index] = True`.
@@ -69,7 +76,7 @@ File: [protocol/messages.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-shari
 ### 3.1. Class `TrackerState` (`tracker/state.py`)
 
 - **`register_peer(...)`**: Đăng ký hoặc cập nhật thời gian `last_seen` của Peer trong cấu trúc Swarm `swarms[info_hash]`. Nếu `event == "stopped"`, xóa Peer ra khỏi Swarm.
-- **`get_peers(...)`**: Trả về danh sách địa chỉ `IP:Port` của các Peer đang chia sẻ file, tự động loại trừ chính nút gửi yêu cầu (`exclude_peer_id`).
+- **`get_peers(...)`**: Trả về danh sách peer đang chia sẻ file gồm `peer_id`, `ip`, `port` và `public_ip` (từ STUN nếu có), tự động loại trừ chính nút gửi yêu cầu (`exclude_peer_id`).
 - **`cleanup_stale_peers()`**: Quét dọn các Peer "chết" quá thời hạn timeout (60 giây).
 
 ### 3.2. Class `TrackerServer` (`tracker/tracker_server.py`)
@@ -125,7 +132,7 @@ Nút Peer đóng vai trò làm Server lắng nghe để phục vụ cho các Pee
   1. Đợi nhận thông điệp `HANDSHAKE` từ đối phương. Kiểm tra `info_hash` trong tin nhắn có đúng với file mình đang mở không.
   2. Phản hồi `HANDSHAKE_RESPONSE` và gửi ngay tin nhắn `BITFIELD` (báo mảng mảnh mình đang sở hữu).
   3. Vào vòng lặp nhận tin nhắn từ đối phương:
-     - Nếu nhận `REQUEST(piece_index)`: Đọc dữ liệu mảnh từ đĩa qua `piece_manager.read_piece(piece_index)`, mã hóa Base64 và phản hồi tin nhắn `PIECE(piece_index, data)`.
+     - Nếu nhận `REQUEST(piece_index)`: Đọc dữ liệu mảnh từ đĩa qua `piece_manager.read_piece(piece_index)` và gửi phản hồi Binary `PIECE(piece_index, raw_bytes)`.
      - Nếu nhận `KEEP_ALIVE`: Bỏ qua duy trì kết nối.
 
 #### 🔹 `broadcast_have(piece_index: int)`
@@ -171,12 +178,17 @@ File: [peer/transfer_engine.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-sh
   4. Gọi `_download_piece_from_any_peer(target_piece)` để xin dữ liệu mảnh.
   5. Xóa `target_piece` khỏi `in_flight_pieces`.
 
-#### 🔹 `_download_piece_from_any_peer(piece_index) -> bool`
-- Tìm trong `connected_peers` danh sách các máy sở hữu mảnh `piece_index`.
-- Gửi tin nhắn `REQUEST(piece_index)` qua TCP socket tới máy đó.
-- Nhận thông điệp `PIECE`, giải mã Base64 dữ liệu.
-- Gọi `piece_manager.write_piece(piece_index, data)` để ghi đĩa và kiểm tra checksum SHA-256.
-- Nếu thành công, gọi `peer_node.broadcast_have(piece_index)` để phát tin tức cho toàn mạng P2P.
+#### 🔹 `_download_piece_from_any_peer(piece_index) -> bool` / Pipelining (`peer/connection.py`, `peer/transfer_engine.py`, `peer/peer_selector.py`)
+- **`PeerConnection.send_request()` / `receive_piece_or_control()`**: Tách gửi `REQUEST` và nhận phản hồi để hỗ trợ pipeline trên cùng socket TCP/Relay (bật `TCP_NODELAY`).
+- **`TransferEngine.TCP_PIPELINE_DEPTH = 4`**: Duy trì hàng đợi FIFO tối đa 4 yêu cầu đang bay trên một phiên TCP/Relay. Khi nhận `CHOKE`, độ sâu giảm về 1; khi nhận `PIECE` hợp lệ, khôi phục về 4. Khi lỗi đường truyền, các slot dư được trả lại qua `PeerSelector.release_request()` để 1 lần rớt chỉ ghi nhận tối đa 1 thất bại.
+- **`_extract_piece_bytes()`**: Nhận trực tiếp `bytes` từ Binary `PIECE` (`0x01`) và vẫn giải mã được JSON Base64 cũ để tương thích ngược.
+- Gọi `piece_manager.write_piece(piece_index, data)` để ghi đĩa và kiểm tra checksum SHA-256; nếu thành công, gọi `peer_node.broadcast_have(piece_index)`.
+
+#### 🔹 Tìm đường `auto` & Khởi động nhanh (`peer/client.py`, `peer/transfer_engine.py`)
+- **`_should_try_direct_tcp(peer)`**: Bỏ qua dải private LAN / link-local (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`) khi cả hai peer đều có `public_ip` khác nhau; vẫn thử cùng LAN, loopback và IP public/VPN (`--advertise-ip`). **`DIRECT_TCP_PROBE_TIMEOUT = 2.0s`**.
+- **Phát hiện Symmetric NAT**: `P2PClient.start()` đặt `NATType.SYMMETRIC` khi quan sát `> 1` mapping `srflx` khác nhau từ STUN; `_find_udp_peer()` chuyển thẳng sang `RELAY` mà không chờ hết timeout đục lỗ. Trong `nat/stun_client.py`, `_stun_request()` kiểm tra địa chỉ nguồn `resp_addr` khi bật `CHANGE_REQUEST` (tránh server RFC 5389 bỏ qua cờ này làm nhận diện nhầm `Full Cone NAT`), Test 3 và `gather_candidates()` lọc trùng theo địa chỉ IPv4 đã phân giải (tránh hỏi lặp server cùng IP như `stun.l.google.com` và `stun1.l.google.com`) rồi so sánh cả `public_ip` lẫn `public_port`, đồng thời tự động chuyển sang STUN server dự phòng hỗ trợ RFC 3489 (`stun.voipbuster.com:3478`) cho Test 2/Test 4 hoặc trả `NATType.UNKNOWN` nếu không có server nào hỗ trợ `CHANGE_REQUEST`.
+- **Chu kỳ đục lỗ**: `PUNCH_RETRY_INTERVAL = 6.0s`, `DIRECT_PROBE_TIMEOUT = 20.0s`, poll `0.25s`.
+- **Khôi phục tiến độ (`_load_progress()`)**: Bỏ qua bước băm SHA-256 trên file mới 0 byte khi không có `.progress.json` và file chưa tồn tại từ trước; khi resume luôn xác minh lại SHA-256 trên đĩa.
 
 #### 🔹 `_save_progress()` & `_remove_progress_file()`
 - Ghi đĩa file `.progress.json` chứa `info_hash` và mảng `bitfield` phục vụ việc Resume download khi tạm ngắt chương trình.
@@ -206,10 +218,10 @@ sequenceDiagram
     Engine->>PeerA: TCP Connect & HANDSHAKE (info_hash)
     PeerA-->>Engine: HANDSHAKE_RESPONSE & BITFIELD ([True, True, True])
     
-    loop Worker Threads Tải Song Song
-        Engine->>Engine: Lựa chọn mảnh hiếm nhất (Rarest-First) -> Chọn Piece 0
-        Engine->>PeerA: REQUEST (piece_index=0)
-        PeerA->>Engine: PIECE (piece_index=0, data=Base64)
+    loop Pipeline TCP/Relay (tối đa 4 request)
+        Engine->>Engine: Lấy mảnh còn thiếu theo thứ tự FIFO từ missing_pieces() (Rarest-First dùng ở --transport tcp)
+        Engine->>PeerA: REQUEST (piece_index=0..3)
+        PeerA->>Engine: Binary PIECE [0x01][piece_index][raw bytes]
         Engine->>Disk: write_piece(0, data) -> Verify SHA-256
         Disk-->>Engine: Ghi đĩa thành công -> bitfield[0] = True
         Engine->>PeerA: broadcast_have(0)
@@ -218,3 +230,19 @@ sequenceDiagram
     Engine->>Tracker: ANNOUNCE (event="completed", left=0)
     Engine-->>User: 🎉 TẢI HOÀN TẤT 100% -> Chuyển sang chế độ Seeder
 ```
+
+---
+
+## PHẦN 5: TRUYỀN TRỰC TIẾP QUA UDP (`nat/udp_transfer.py`, `nat/hole_punch.py`)
+
+- **Socket UDP dùng chung**: Cấu hình `SO_RCVBUF` và `SO_SNDBUF` lên **4 MiB** trong `P2PClient.start()`.
+- **Giao thức `P2PF`**:
+  - `CHUNK_SIZE = 1200` byte, `WINDOW = 64` (tùy chỉnh `16–256` qua `--udp-window`).
+  - `REQUEST_RETRY_INTERVAL = 0.25s`, giới hạn upload `MAX_UPLOADS_PER_PEER = 4`, `MAX_TOTAL_UPLOADS = 16`.
+  - Gói `SACK = 5` (struct `!I4Q`, payload 36 byte: `cum_ack` + bitmask **256-bit** cho tối đa 256 gói sau `cum_ack`). Phía nhận gửi SACK mỗi 8 gói mới, khi có 3 gói vượt thứ tự sau lỗ (và báo ngay khi lấp xong lỗ cũ), theo timer **15 ms**, và gửi **2 gói SACK hoàn tất** khi đủ mảnh.
+- **Điều khiển phía gửi (`_send_piece`)**:
+  - Rút toàn bộ hàng đợi ACK/SACK theo lô mỗi vòng và kiểm tra biên `cum_ack <= total_packets`.
+  - **Adaptive RTO (Jacobson/Karels)**: khởi tạo `0.35s`, giới hạn `80 ms – 1.5 s`.
+  - **Fast Retransmit**: gửi lại ngay `cum_ack` khi SACK xác nhận `>= 3` gói sau lỗ, cooldown lặp lại `max(0.05, srtt or 0.05)`.
+  - **AIMD `cwnd` & pacing**: bắt đầu từ `min(16, window)` tăng tới `window`; khi mất gói giảm `× 0.7` (sàn `8`), tối đa 1 lần giảm mỗi RTT. Pacing nhẹ theo chùm tối đa 4 gói, quét timeout mỗi `20 ms`.
+- **Quản lý hole punching (`HolePunchManager`)**: Cache kết quả phân giải DNS STUN trong `_keepalive_loop` và tách riêng `_punch_lock` để không giữ `_socket_lock` suốt 5 giây chạy `punch()`.

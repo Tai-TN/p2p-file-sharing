@@ -6,7 +6,7 @@
 > **Cập nhật 26/10/2026:** Sơ đồ và các bước bên dưới là bản kế hoạch cũ; đoạn
 > “TCP trên UDP socket đã hole punch” không khả thi. Source hiện thử kết nối trực
 > tiếp bằng nhiều ứng viên UDP và dùng chính UDP để truyền mảnh khi probe/ACK thành
-> công. Cách chạy và giới hạn thực tế ở `docs/KE_HOACH_P2P_INTERNET.md`.
+> công. Cách chạy và giới hạn thực tế ở `docs/TRIEN_KHAI_VPS.md`.
 
 > **Cập nhật 07/11/2026:** Đã thêm chế độ `auto` và relay TCP trên tracker cho
 > trường hợp đường trực tiếp thất bại. Xem `docs/TRIEN_KHAI_VPS.md` để triển khai.

@@ -4,12 +4,15 @@ import time
 import socket
 import base64
 import binascii
+import ipaddress
 import threading
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Dict, List, Optional, Tuple, Any
 from storage.piece_manager import PieceManager
 from protocol.messages import (
     MessageType,
+    enable_tcp_nodelay,
     send_msg,
     recv_msg,
     create_announce_msg,
@@ -35,8 +38,16 @@ class TransferEngine:
     và điều phối các Worker Thread để tải song song các mảnh (Pieces) còn thiếu.
     """
     HEARTBEAT_INTERVAL = 20.0
-    PUNCH_RETRY_INTERVAL = 30.0
-    DIRECT_PROBE_TIMEOUT = 100.0
+    PUNCH_RETRY_INTERVAL = 6.0
+    DIRECT_PROBE_TIMEOUT = 20.0
+    DIRECT_TCP_PROBE_TIMEOUT = 2.0
+    TCP_PIPELINE_DEPTH = 4
+    _PRIVATE_LAN_NETWORKS = (
+        ipaddress.IPv4Network("10.0.0.0/8"),
+        ipaddress.IPv4Network("172.16.0.0/12"),
+        ipaddress.IPv4Network("192.168.0.0/16"),
+        ipaddress.IPv4Network("169.254.0.0/16"),
+    )
 
     def __init__(self, peer_id: str, tracker_host: str, tracker_port: int,
                  listen_port: int, piece_manager: PieceManager,
@@ -73,6 +84,9 @@ class TransferEngine:
         self._last_tracker_error: Optional[str] = None
         self._next_punch_attempt: Dict[str, float] = {}
         self.current_path: Optional[str] = None
+        # True chỉ khi đã nhận được ít nhất một mảnh qua kênh mã hóa trên current_path;
+        # giao diện dựa vào cờ này để hiện nhãn "đã mã hóa", không dựa vào tên đường.
+        self.path_encrypted = False
         self._auto_sock: Optional[socket.socket] = None
         self._worker_threads: List[threading.Thread] = []
 
@@ -337,13 +351,84 @@ class TransferEngine:
         if not self._download_udp_session(seeder_ids) and self.is_running:
             self.is_running = False
 
-    def _connect_and_handshake(self, ip: str, port: int) -> Optional[socket.socket]:
-        """Thực hiện kết nối socket TCP và thực hiện Bắt tay (Handshake) với Peer khác."""
+    @staticmethod
+    def _extract_piece_bytes(resp: Dict[str, Any]) -> Optional[bytes]:
+        """
+        Trích xuất dữ liệu byte thô từ phản hồi PIECE (hỗ trợ cả nhị phân và Base64 cũ).
+
+        Args:
+            resp: Thông điệp PIECE nhận được từ peer.
+
+        Returns:
+            Dữ liệu ``bytes`` hợp lệ, hoặc ``None`` nếu kiểu dữ liệu hoặc Base64 không hợp lệ.
+        """
+        data = resp.get("data")
+        if isinstance(data, (bytes, bytearray)):
+            return bytes(data)
+        if isinstance(data, str):
+            try:
+                return base64.b64decode(data, validate=True)
+            except (ValueError, binascii.Error):
+                return None
+        return None
+
+    def _should_try_direct_tcp(self, peer: Dict) -> bool:
+        """
+        Kiểm tra có nên thử kết nối TCP trực tiếp tới ``peer`` hay không.
+
+        Chỉ bỏ qua khi IP peer là địa chỉ LAN riêng (RFC 1918 / link-local) và
+        cả hai peer đều có public IP từ STUN nhưng khác nhau. Loopback, cùng LAN,
+        IP public và trường hợp thiếu public IP vẫn trả ``True``.
+
+        Args:
+            peer: Thông tin peer từ tracker (chứa ``ip`` và tùy chọn ``public_ip``).
+
+        Returns:
+            ``True`` nếu nên thử kết nối TCP trực tiếp, ``False`` nếu cần bỏ qua.
+        """
+        ip = peer.get("ip", "")
+        if not isinstance(ip, str):
+            return False
+        try:
+            addr = ipaddress.IPv4Address(ip)
+        except ValueError:
+            return False
+
+        # Dùng dải LAN/link-local để tránh nhận nhầm dải tài liệu RFC 5737 (vd 203.0.113.9) là LAN.
+        is_private_lan = (
+            not addr.is_loopback
+            and any(addr in network for network in self._PRIVATE_LAN_NETWORKS)
+        )
+        my_public_ip = self.nat_info.public_ip if self.nat_info else ""
+        peer_public_ip = peer.get("public_ip", "")
+        if (
+            is_private_lan
+            and isinstance(peer_public_ip, str)
+            and my_public_ip
+            and peer_public_ip
+            and my_public_ip != peer_public_ip
+        ):
+            return False
+        return True
+
+    def _connect_and_handshake(self, ip: str, port: int, timeout: float = 5.0) -> Optional[socket.socket]:
+        """
+        Mở socket TCP tới peer, bật TCP_NODELAY và thực hiện bắt tay HANDSHAKE.
+
+        Args:
+            ip: Địa chỉ IP của peer đích.
+            port: Cổng TCP lắng nghe của peer đích.
+            timeout: Thời gian chờ kết nối và bắt tay theo giây.
+
+        Returns:
+            Socket đã handshake thành công, hoặc ``None`` nếu thất bại.
+        """
         sock = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(5.0)
+            sock.settimeout(timeout)
             sock.connect((ip, port))
+            enable_tcp_nodelay(sock)
             secure = self._handshake_existing_socket(sock)
             if secure is None:
                 sock.close()
@@ -373,79 +458,166 @@ class TransferEngine:
             print(f"[TransferEngine {self.peer_id}] Không lập được kênh mã hóa: {exc}")
             return None
 
-    def _download_tcp_session(self, sock: socket.socket, peer_id: str, path: str) -> bool:
-        """Tải các mảnh peer có qua một socket direct hoặc relay."""
+    def _set_path(self, path: str) -> None:
+        """Đổi đường truyền đang thử; đường mới chưa được coi là đã mã hóa cho tới mảnh đầu tiên."""
+        if path != self.current_path:
+            self.path_encrypted = False
         self.current_path = path
+
+    def _mark_encrypted(self, sock) -> None:
+        """Ghi nhận đã nhận dữ liệu thật qua kênh mã hóa (SecureChannel) trên đường hiện tại."""
+        if getattr(type(sock), "IS_SECURE_CHANNEL", False):
+            self.path_encrypted = True
+
+    def _download_tcp_session(self, sock: socket.socket, peer_id: str, path: str) -> bool:
+        """
+        Tải các mảnh còn thiếu qua socket direct hoặc relay bằng pipeline FIFO.
+
+        Duy trì tối đa ``TCP_PIPELINE_DEPTH`` yêu cầu đang bay, xử lý CHOKE theo
+        đúng thứ tự FIFO và luôn giải phóng mọi slot đã reserve trong ``finally``.
+        Hỗ trợ đồng thời dữ liệu PIECE nhị phân mới và JSON Base64 cũ.
+
+        Args:
+            sock: Socket direct hoặc relay đã hoàn tất HANDSHAKE.
+            peer_id: Định danh của peer gửi.
+            path: Tên tuyến tải (ví dụ ``DIRECT_TCP`` hoặc ``RELAY``).
+
+        Returns:
+            True nếu file đã hoàn tất, False nếu phiên tải lỗi hoặc bị dừng.
+        """
+        self._set_path(path)
         self._auto_sock = sock
         connection = PeerConnection(self.peer_id, peer_id, self.info_hash, "", 0)
         selector = self._selectors[path]
+        pending: deque[Tuple[int, float]] = deque()
+        session_failed = False
         try:
             connection.attach_handshaken_socket(sock)
             if len(connection.bitfield) > self.piece_manager.num_pieces:
                 return False
             connection.send_interested()
+            connection.set_timeout(15.0)
             print(f"[TransferEngine {self.peer_id}] Đường {path} tới {peer_id} sẵn sàng")
+
+            remaining: deque[int] = deque(
+                piece_index
+                for piece_index in self.piece_manager.missing_pieces()
+                if piece_index < len(connection.bitfield) and connection.bitfield[piece_index]
+            )
+            target_depth = self.TCP_PIPELINE_DEPTH
             choke_deadline = time.monotonic() + 20.0
-            for piece_index in self.piece_manager.missing_pieces():
+
+            while self.is_running and (remaining or pending):
+                while self.is_running and remaining and len(pending) < target_depth:
+                    next_piece = remaining[0]
+                    chosen = selector.select_peer([(peer_id, {})], self._piece_size(next_piece))
+                    if chosen is None:
+                        break
+                    remaining.popleft()
+                    # Đưa vào pending ngay sau khi reserve để finally giải phóng nếu gửi lỗi.
+                    pending.append((next_piece, time.perf_counter()))
+                    if not connection.send_request(next_piece):
+                        session_failed = True
+                        return False
+
                 if not self.is_running:
                     return False
-                if piece_index >= len(connection.bitfield) or not connection.bitfield[piece_index]:
+
+                if not pending:
+                    # Không có request đang bay và selector đang cooldown (CHOKE/backoff).
+                    if time.monotonic() >= choke_deadline:
+                        return False
+                    time.sleep(0.1)
                     continue
-                while self.is_running:
-                    chosen = selector.select_peer([(peer_id, {})], self._piece_size(piece_index))
-                    if chosen is None:
-                        if time.monotonic() >= choke_deadline:
-                            return False
-                        time.sleep(0.1)
-                        continue
-                    try:
-                        connection.set_timeout(15.0)
-                        started = time.perf_counter()
-                        response = connection.request_piece(piece_index)
-                        elapsed = max(time.perf_counter() - started, 1e-6)
-                    except (OSError, EOFError, ValueError):
-                        selector.record_failure(peer_id)
-                        raise
-                    if response and response.get("type") == MessageType.CHOKE.value:
-                        selector.record_choke(peer_id)
-                        if time.monotonic() >= choke_deadline:
-                            return False
-                        continue
-                    if (not response or response.get("type") != MessageType.PIECE.value
-                            or response.get("piece_index") != piece_index
-                            or not isinstance(response.get("data"), str)):
-                        selector.record_failure(peer_id)
+
+                response = connection.receive_piece_or_control()
+                if not response:
+                    session_failed = True
+                    return False
+
+                resp_type = response.get("type")
+                expected_piece_idx, started = pending[0]
+                if resp_type == MessageType.CHOKE.value:
+                    pending.popleft()
+                    remaining.appendleft(expected_piece_idx)
+                    selector.record_choke(peer_id)
+                    # Hạ depth về 1 để không bơm thêm REQUEST khi peer đang choke.
+                    target_depth = 1
+                    if time.monotonic() >= choke_deadline:
                         return False
-                    try:
-                        data = base64.b64decode(response["data"], validate=True)
-                    except (ValueError, binascii.Error):
-                        selector.record_failure(peer_id)
-                        return False
-                    if not self.piece_manager.write_piece(piece_index, data):
-                        selector.record_failure(peer_id)
-                        return False
-                    selector.record_success(peer_id, len(data), elapsed)
-                    self._record_rate(peer_id, len(data))
-                    if self.peer_node:
-                        self.peer_node.record_download(peer_id, len(data))
-                    break
-                print(f"[TransferEngine {self.peer_id}] Piece {piece_index} ✓ {path} "
+                    continue
+
+                # Tránh lỗi bool == int (True == 1) và từ chối phản hồi sai thứ tự FIFO.
+                resp_piece_idx = response.get("piece_index")
+                if (
+                    resp_type != MessageType.PIECE.value
+                    or not isinstance(resp_piece_idx, int)
+                    or isinstance(resp_piece_idx, bool)
+                    or resp_piece_idx != expected_piece_idx
+                ):
+                    session_failed = True
+                    return False
+
+                data = self._extract_piece_bytes(response)
+                if data is None:
+                    session_failed = True
+                    return False
+                if not self.piece_manager.write_piece(expected_piece_idx, data):
+                    session_failed = True
+                    return False
+
+                pending.popleft()
+                elapsed = max(time.perf_counter() - started, 1e-6)
+                selector.record_success(peer_id, len(data), elapsed)
+                self._mark_encrypted(sock)
+                target_depth = self.TCP_PIPELINE_DEPTH
+                self._record_rate(peer_id, len(data))
+                if self.peer_node:
+                    self.peer_node.record_download(peer_id, len(data))
+                print(f"[TransferEngine {self.peer_id}] Piece {expected_piece_idx} ✓ {path} "
                       f"({self.piece_manager.progress_percentage():.1f}%)")
                 if self.peer_node:
-                    self.peer_node.broadcast_have(piece_index)
+                    self.peer_node.broadcast_have(expected_piece_idx)
+
             return self.piece_manager.is_complete()
         except (OSError, EOFError, ValueError) as exc:
+            session_failed = True
             print(f"[TransferEngine {self.peer_id}] Đường {path} lỗi: {exc}")
             return False
         finally:
+            # Tối đa 1 lần record_failure cho cả phiên lỗi; khi dừng gọn chỉ release slot.
+            failure_recorded = False
+            while pending:
+                pending.popleft()
+                if session_failed and self.is_running and not failure_recorded:
+                    selector.record_failure(peer_id)
+                    failure_recorded = True
+                else:
+                    selector.release_request(peer_id)
             if self._auto_sock is sock:
                 self._auto_sock = None
             connection.close()
             sock.close()
 
     def _find_udp_peer(self, peers: List[Dict]) -> Optional[str]:
+        """
+        Tìm một seeder có thể kết nối trực tiếp qua UDP (STUN + hole punching).
+
+        Bỏ qua ngay khi phát hiện NAT đối xứng (``NATType.SYMMETRIC``) để chuyển
+        thẳng sang relay mà không chờ hết ``DIRECT_PROBE_TIMEOUT``.
+
+        Args:
+            peers: Danh sách peer nhận được từ tracker.
+
+        Returns:
+            ``peer_id`` của seeder đã đục lỗ UDP thành công, hoặc ``None`` nếu không có.
+        """
         if not (self.nat_info and self.udp_transfer and self.signal_channel
                 and self.signal_channel.is_connected):
+            return None
+        if self.nat_info.nat_type == NATType.SYMMETRIC:
+            print(f"[TransferEngine {self.peer_id}] NAT đối xứng (SYMMETRIC); "
+                  "bỏ qua thử DIRECT_UDP, chuyển RELAY")
             return None
         candidates = [p for p in peers if p.get("left") == 0
                       and isinstance(p.get("udp_port"), int) and p["udp_port"] > 0]
@@ -471,7 +643,8 @@ class TransferEngine:
                     self.signal_channel.request_punch(peer_id)
             if not self.signal_channel.is_connected:
                 break
-            time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
+            # Poll 0.25s giúp bắt được endpoint ngay sau khi hole punch vừa xong.
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
         print(f"[TransferEngine {self.peer_id}] DIRECT_UDP không khả dụng sau "
               f"tối đa {self.DIRECT_PROBE_TIMEOUT:.0f} giây; chuyển RELAY")
         return None
@@ -482,7 +655,7 @@ class TransferEngine:
         peer_ids = [peer_id] if isinstance(peer_id, str) else list(dict.fromkeys(peer_id))
         if not peer_ids:
             return False
-        self.current_path = "DIRECT_UDP"
+        self._set_path("DIRECT_UDP")
         print(f"[TransferEngine {self.peer_id}] DIRECT_UDP: {len(peer_ids)} peer, "
               f"{self.udp_parallel} mảnh song song")
         selector = self._selectors["DIRECT_UDP"]
@@ -537,6 +710,8 @@ class TransferEngine:
                     if data is not None and self.piece_manager.write_piece(piece_index, data):
                         elapsed = max(time.perf_counter() - request_started, 1e-6)
                         selector.record_success(chosen_id, len(data), elapsed)
+                        # Gói UDP chỉ được nhận khi có khóa phiên UdpSession (nat/udp_transfer.py).
+                        self.path_encrypted = True
                         self._record_rate(chosen_id, len(data))
                         verified_bytes += len(data)
                         if self.peer_node:
@@ -578,7 +753,15 @@ class TransferEngine:
         return not failed and self.is_running and self.piece_manager.is_complete()
 
     def _auto_worker_loop(self) -> None:
-        """Thử direct TCP, direct UDP (100 giây), rồi relay theo từng kết nối."""
+        """
+        Tự động dò đường tải theo thứ tự ``DIRECT_TCP`` → ``DIRECT_UDP`` → ``RELAY``.
+
+        Args:
+            Không có.
+
+        Returns:
+            None.
+        """
         self._route_deadline = time.monotonic() + self.DIRECT_PROBE_TIMEOUT
         while self.is_running and not self.piece_manager.is_complete():
             peers = self._announce_to_tracker()
@@ -602,7 +785,11 @@ class TransferEngine:
             if not (isinstance(peer_id, str) and isinstance(ip, str)
                     and isinstance(port, int) and 1 <= port <= 65535):
                 continue
-            sock = self._connect_and_handshake(ip, port)
+            if not self._should_try_direct_tcp(peer):
+                print(f"[TransferEngine {self.peer_id}] Bỏ qua DIRECT_TCP tới {peer_id} "
+                      f"({ip}:{port}) vì khác mạng NAT")
+                continue
+            sock = self._connect_and_handshake(ip, port, timeout=self.DIRECT_TCP_PROBE_TIMEOUT)
             if sock and self._download_tcp_session(sock, peer_id, "DIRECT_TCP"):
                 return
 
@@ -629,7 +816,7 @@ class TransferEngine:
                 if not isinstance(peer_id, str):
                     continue
                 try:
-                    self.current_path = "RELAY"
+                    self._set_path("RELAY")
                     sock = open_relay(self.tracker_host, self.tracker_port,
                                       self.peer_id, peer_id, self.info_hash,
                                       on_socket=lambda connected: setattr(self, "_auto_sock", connected))
@@ -725,13 +912,20 @@ class TransferEngine:
 
     def _download_piece(self, piece_index: int, my_conns: Dict[str, PeerConnection]) -> bool:
         """
-        Tải một piece bằng connection riêng của worker.
+        Tải một mảnh bằng connection riêng của worker (hỗ trợ PIECE nhị phân và Base64 cũ).
 
         ``my_conns`` có dạng ``{peer_id: PeerConnection}`` và không được
         dùng chung giữa các worker; slot choking vẫn được tính theo peer_id.
 
         Mỗi request đã reserve trong PeerSelector được kết thúc ĐÚNG MỘT lần
         bằng record_success / record_choke / record_failure (qua _fail).
+
+        Args:
+            piece_index: Chỉ số mảnh cần tải.
+            my_conns: Bản đồ connection thuộc riêng worker hiện tại.
+
+        Returns:
+            True nếu tải, xác minh SHA-256 và ghi mảnh thành công; ngược lại False.
         """
         with self.lock:
             available_peers = [
@@ -808,13 +1002,9 @@ class TransferEngine:
             # Luồng tin bị lệch → bỏ connection này
             return self._fail(p_id, my_conns, drop_conn=True, bad_data=True)
 
-        # ── Giai đoạn 4: Kiểm tra dữ liệu Base64 ─────────────────────────
-        raw_b64 = resp.get("data")
-        if not isinstance(raw_b64, str):
-            return self._fail(p_id, my_conns, bad_data=True)
-        try:
-            piece_data = base64.b64decode(raw_b64, validate=True)
-        except ValueError:
+        # ── Giai đoạn 4: Trích xuất dữ liệu mảnh (nhị phân hoặc Base64 cũ) ──
+        piece_data = self._extract_piece_bytes(resp)
+        if piece_data is None:
             return self._fail(p_id, my_conns, bad_data=True)
 
         # ── Giai đoạn 5: Ghi mảnh (kèm kiểm tra SHA-256) ─────────────────
@@ -833,7 +1023,8 @@ class TransferEngine:
         # Chỉ cập nhật tốc độ sau khi dữ liệu đã ghi và xác minh thành công.
         self.peer_selector.record_success(p_id, len(piece_data), request_elapsed)
         self._record_rate(p_id, len(piece_data))
-        self.current_path = "DIRECT_TCP"
+        self._set_path("DIRECT_TCP")
+        self._mark_encrypted(getattr(my_conns.get(p_id), "socket", None))
         if self.peer_node:
             # PeerNode dùng số liệu này để xếp hạng regular unchoking.
             self.peer_node.record_download(p_id, len(piece_data))
@@ -983,9 +1174,20 @@ class TransferEngine:
     
     def _load_progress(self) -> None:
         """
-        Khôi phục trạng thái tải, ưu tiên tốc độ: => có 3 trường hợp, có file progress, không có file progress
-        => Verify all piecce, mới khởi taoj => Mảng mặc định là False
+        Khôi phục tiến độ tải bằng cách xác minh dữ liệu thực trên đĩa.
+
+        Chỉ bỏ qua bước băm SHA-256 khi file đích vừa được tạo rỗng và chưa có
+        tệp ``.progress.json``; mọi trường hợp còn lại đều xác minh toàn bộ mảnh.
+
+        Args:
+            Không có.
+
+        Returns:
+            None.
         """
+        if self.piece_manager.is_new_file and not os.path.exists(self.progress_file):
+            print("[TransferEngine] File tải mới chưa có progress; bỏ qua kiểm tra SHA-256 file rỗng")
+            return
         self.piece_manager.verify_all_pieces()
         count = self.piece_manager.completed_pieces_count()
         print(f"[TransferEngine] Đã xác minh trên đĩa: {count}/{self.piece_manager.num_pieces} mảnh")
@@ -1034,6 +1236,7 @@ class TransferEngine:
             "blocked": self.blocked_by_tracker,
             "tracker_ok": self.tracker_ok,
             "path": self.current_path,
+            "encrypted": self.path_encrypted,
         }
 
     def stop(self) -> None:
