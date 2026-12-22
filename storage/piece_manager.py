@@ -76,29 +76,40 @@ class PieceManager:
 
     # ── Tệp trên đĩa ─────────────────────────────────────────────────── #
 
-    def _get_handle(self, path: str):
-        """Lấy file handle của ``path``; đóng tệp lâu không dùng nhất nếu đã mở quá nhiều."""
-        handle = self._handles.get(path)
-        if handle is not None and not handle.closed:
-            self._handles.move_to_end(path)
-            return handle
+    def _get_handle(self, path: str, write: bool = False):
+        """
+        Lấy file handle của ``path``; đóng tệp lâu không dùng nhất nếu đã mở quá nhiều.
+
+        Chỉ mở quyền ghi khi cần ghi: bên chia sẻ chỉ đọc, nên vẫn gửi được các tệp
+        có thuộc tính chỉ đọc (ví dụ tệp trong ``.git/objects``).
+        """
+        entry = self._handles.get(path)
+        if entry is not None:
+            handle, writable = entry
+            if not handle.closed and (writable or not write):
+                self._handles.move_to_end(path)
+                return handle
+            try:
+                handle.close()
+            except Exception:
+                pass
+            del self._handles[path]
         while len(self._handles) >= MAX_OPEN_FILES:
-            _, old = self._handles.popitem(last=False)
+            _, (old, _) = self._handles.popitem(last=False)
             try:
                 old.close()
             except Exception:
                 pass
-        handle = open(path, "r+b")
-        self._handles[path] = handle
+        handle = open(path, "r+b" if write else "rb")
+        self._handles[path] = (handle, write)
         return handle
 
     def close(self) -> None:
         """Đóng mọi file handle an toàn khi hoàn thành."""
         with self.file_lock:
-            for handle in self._handles.values():
+            for handle, _ in self._handles.values():
                 try:
                     if not handle.closed:
-                        handle.flush()
                         handle.close()
                 except Exception:
                     pass
@@ -248,7 +259,7 @@ class PieceManager:
             try:
                 pos = 0
                 for span, file_offset, size in self._iter_spans(offset, expected_length):
-                    f = self._get_handle(span.path)
+                    f = self._get_handle(span.path, write=True)
                     f.seek(file_offset)
                     f.write(view[pos:pos + size])
                     f.flush()
