@@ -457,6 +457,151 @@ class TestStunRequestChangeValidation(unittest.TestCase):
         self.assertEqual(nat_type, NATType.SYMMETRIC)
         self.assertEqual((pub_ip, pub_port), ("115.76.54.203", 16141))
 
+    def test_test3_skips_alt_server_with_same_resolved_ip(self):
+        """Test 3 phải bỏ qua server dự phòng cùng IP với Test 1 để vẫn phát hiện Symmetric NAT."""
+        dns = {
+            "stun.l.google.com": "74.125.250.129",
+            "stun1.l.google.com": "74.125.250.129",
+            "stun.cloudflare.com": "162.159.207.0",
+        }
+        port_by_ip = {"74.125.250.129": 16141, "162.159.207.0": 22840}
+        sent = []
+        mock_sock = MagicMock()
+        mock_sock.sendto.side_effect = lambda data, addr: sent.append((data, addr)) or len(data)
+        mock_sock.recvfrom.side_effect = lambda _: (
+            self._build_reply_for(sent[-1][0], "115.76.54.203", port_by_ip[sent[-1][1][0]]),
+            sent[-1][1],
+        )
+
+        client = STUNClient(
+            stun_servers=[
+                ("stun.l.google.com", 19302),
+                ("stun1.l.google.com", 19302),
+                ("stun.cloudflare.com", 3478),
+            ],
+            timeout=0.5,
+        )
+        with patch("nat.stun_client.socket.gethostbyname", side_effect=dns.get):
+            nat_type, pub_ip, pub_port = client._run_nat_tests(mock_sock, local_ip="192.168.1.13")
+
+        self.assertEqual(nat_type, NATType.SYMMETRIC)
+        self.assertEqual((pub_ip, pub_port), ("115.76.54.203", 16141))
+
+    def test_gather_candidates_skips_duplicate_resolved_ip(self):
+        """gather_candidates() không gửi trùng STUN tới server khác tên miền nhưng cùng IP."""
+        dns = {
+            "stun.l.google.com": "74.125.250.129",
+            "stun1.l.google.com": "74.125.250.129",
+            "stun.cloudflare.com": "162.159.207.0",
+        }
+        mock_sock = MagicMock()
+        mock_sock.getsockname.return_value = ("0.0.0.0", 50000)
+
+        client = STUNClient(
+            stun_servers=[
+                ("stun.l.google.com", 19302),
+                ("stun1.l.google.com", 19302),
+                ("stun.cloudflare.com", 3478),
+            ],
+            timeout=0.5,
+        )
+        client.last_server = ("stun.l.google.com", 19302)
+        primary = NATInfo("115.76.54.203", 16141, "192.168.1.13", 50000, NATType.UNKNOWN)
+        queried_hosts = []
+
+        def fake_stun_request(_sock, host, _port, **_kwargs):
+            queried_hosts.append(host)
+            return ("115.76.54.203", 22840)
+
+        with patch("nat.stun_client.socket.gethostbyname", side_effect=dns.get), \
+             patch("nat.stun_client._stun_request", side_effect=fake_stun_request):
+            candidates = client.gather_candidates(mock_sock, primary)
+
+        self.assertEqual(queried_hosts, ["stun.cloudflare.com"])
+        self.assertEqual(
+            [(c["ip"], c["port"]) for c in candidates],
+            [("192.168.1.13", 50000), ("115.76.54.203", 16141), ("115.76.54.203", 22840)],
+        )
+
+    def test_returns_unknown_when_all_servers_ignore_change_request(self):
+        """Không kết luận nhầm PORT_RESTRICTED khi mọi STUN server đều bỏ qua CHANGE_REQUEST."""
+        dns = {"google.test": "198.51.100.1", "cloudflare.test": "198.51.100.2"}
+        sent = []
+        mock_sock = MagicMock()
+        mock_sock.sendto.side_effect = lambda data, addr: sent.append((data, addr)) or len(data)
+        mock_sock.recvfrom.side_effect = lambda _: (
+            self._build_reply_for(sent[-1][0], "116.110.166.194", 45079),
+            sent[-1][1],
+        )
+
+        client = STUNClient(
+            stun_servers=[("google.test", 19302), ("cloudflare.test", 3478)],
+            timeout=0.5,
+        )
+        with patch("nat.stun_client.socket.gethostbyname", side_effect=dns.get):
+            nat_type, pub_ip, pub_port = client._run_nat_tests(mock_sock, local_ip="192.168.1.13")
+
+        self.assertEqual(nat_type, NATType.UNKNOWN)
+        self.assertEqual((pub_ip, pub_port), ("116.110.166.194", 45079))
+
+    def test_falls_back_to_rfc3489_server_for_change_request(self):
+        """Khi server đầu bỏ qua CHANGE_REQUEST, chuyển sang server hỗ trợ để phân loại Restricted Cone."""
+        dns = {"google.test": "198.51.100.1", "rfc3489.test": "198.51.100.2"}
+        sent = []
+        mock_sock = MagicMock()
+        mock_sock.sendto.side_effect = lambda data, addr: sent.append((data, addr)) or len(data)
+
+        def fake_recvfrom(_bufsize):
+            req, (ip, port) = sent[-1]
+            flags = struct.unpack(">I", req[24:28])[0] if len(req) >= 28 else 0
+            if ip == "198.51.100.1":
+                # Server RFC 5389 bỏ qua CHANGE_REQUEST
+                return self._build_reply_for(req, "116.110.166.194", 45079), (ip, port)
+            # Server RFC 3489: Test 2 (change IP+port) bị NAT chặn (timeout); Test 4 (change port) qua được
+            if flags & 0x04:
+                raise socket.timeout("NAT dropped reply from alt IP")
+            if flags & 0x02:
+                return self._build_reply_for(req, "116.110.166.194", 45079), (ip, 3479)
+            return self._build_reply_for(req, "116.110.166.194", 45079), (ip, port)
+
+        mock_sock.recvfrom.side_effect = fake_recvfrom
+        client = STUNClient(
+            stun_servers=[("google.test", 19302), ("rfc3489.test", 3478)],
+            timeout=0.1,
+        )
+        with patch("nat.stun_client.socket.gethostbyname", side_effect=dns.get):
+            nat_type, pub_ip, pub_port = client._run_nat_tests(mock_sock, local_ip="192.168.1.13")
+
+        self.assertEqual(nat_type, NATType.RESTRICTED_CONE)
+        self.assertEqual((pub_ip, pub_port), ("116.110.166.194", 45079))
+
+    def test_falls_back_to_rfc3489_server_detects_full_cone(self):
+        """Khi server đầu bỏ qua CHANGE_REQUEST, server dự phòng hỗ trợ CHANGE_REQUEST phát hiện FULL_CONE."""
+        dns = {"google.test": "198.51.100.1", "rfc3489.test": "198.51.100.2"}
+        sent = []
+        mock_sock = MagicMock()
+        mock_sock.sendto.side_effect = lambda data, addr: sent.append((data, addr)) or len(data)
+
+        def fake_recvfrom(_bufsize):
+            req, (ip, port) = sent[-1]
+            flags = struct.unpack(">I", req[24:28])[0] if len(req) >= 28 else 0
+            if ip == "198.51.100.1":
+                return self._build_reply_for(req, "116.110.166.194", 45079), (ip, port)
+            if (flags & 0x06) == 0x06:
+                return self._build_reply_for(req, "116.110.166.194", 45079), ("198.51.100.3", 3479)
+            return self._build_reply_for(req, "116.110.166.194", 45079), (ip, port)
+
+        mock_sock.recvfrom.side_effect = fake_recvfrom
+        client = STUNClient(
+            stun_servers=[("google.test", 19302), ("rfc3489.test", 3478)],
+            timeout=0.1,
+        )
+        with patch("nat.stun_client.socket.gethostbyname", side_effect=dns.get):
+            nat_type, pub_ip, pub_port = client._run_nat_tests(mock_sock, local_ip="192.168.1.13")
+
+        self.assertEqual(nat_type, NATType.FULL_CONE)
+        self.assertEqual((pub_ip, pub_port), ("116.110.166.194", 45079))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
