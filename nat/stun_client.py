@@ -235,19 +235,48 @@ def _stun_request(sock: socket.socket,
                   change_port: bool = False,
                   timeout: float = 3.0) -> Optional[Tuple[str, int]]:
     """
-    Gửi STUN Binding Request đến server và trả về (public_ip, public_port).
-    Thử lại tối đa 3 lần nếu không nhận được response.
+    Gửi STUN Binding Request đến server và trả về ``(public_ip, public_port)``.
+    Thử lại tối đa 3 lần khi timeout; nếu bật ``change_ip``/``change_port``,
+    xác minh gói phản hồi thực sự đến từ IP/cổng khác với server đích.
+
+    Args:
+        sock: Socket UDP đã bind dùng để gửi/nhận STUN.
+        server_host: Tên miền hoặc địa chỉ IPv4 của STUN server.
+        server_port: Cổng UDP của STUN server.
+        change_ip: True nếu yêu cầu server trả lời từ IP khác (Test 2 RFC 3489).
+        change_port: True nếu yêu cầu server trả lời từ cổng khác (Test 2/4 RFC 3489).
+        timeout: Thời gian chờ mỗi lần gửi (giây).
+
+    Returns:
+        Tuple ``(public_ip, public_port)`` nếu nhận phản hồi hợp lệ, hoặc ``None``
+        nếu timeout, lỗi mạng, hoặc server bỏ qua ``CHANGE_REQUEST``.
     """
+    try:
+        # Phân giải IP trước để so sánh chính xác địa chỉ nguồn khi kiểm tra CHANGE_REQUEST.
+        target_ip = socket.gethostbyname(server_host)
+    except OSError as e:
+        logger.debug(f"Không phân giải được STUN server {server_host}: {e}")
+        return None
+
     transaction_id = _build_transaction_id()
     request = _build_binding_request(transaction_id, change_ip, change_port)
 
     sock.settimeout(timeout)
     for attempt in range(3):
         try:
-            sock.sendto(request, (server_host, server_port))
-            data, _ = sock.recvfrom(2048)
+            sock.sendto(request, (target_ip, server_port))
+            data, resp_addr = sock.recvfrom(2048)
             result = _parse_stun_response(data, transaction_id)
             if result:
+                # Server RFC 5389 (như Google/Cloudflare) thường bỏ qua CHANGE_REQUEST và
+                # trả lời từ đúng IP:port cũ — không được coi là qua Test 2/Test 4.
+                if ((change_ip and resp_addr[0] == target_ip)
+                        or (change_port and resp_addr[1] == server_port)):
+                    logger.debug(
+                        f"STUN server {server_host}:{server_port} bỏ qua CHANGE_REQUEST "
+                        f"(trả từ {resp_addr[0]}:{resp_addr[1]})"
+                    )
+                    return None
                 return result
         except socket.timeout:
             logger.debug(f"STUN timeout (lần {attempt + 1}/3) tới {server_host}:{server_port}")
@@ -437,24 +466,20 @@ class STUNClient:
             logger.debug("Test 2 thành công → Full Cone NAT")
             return NATType.FULL_CONE, pub_ip1, pub_port1
 
-        # ── Test 3: Gửi tới server thứ hai (IP khác), lấy mapped port ─── #
-        # Dùng server dự phòng để lấy mapping từ IP server khác
-        alt_server = None
-        for h, p in self.stun_servers[1:]:
-            if h != server_host:
-                alt_server = (h, p)
-                break
-
-        if alt_server:
-            result3 = _stun_request(sock, alt_server[0], alt_server[1], timeout=self.timeout)
+        # ── Test 3: Gửi tới server thứ hai (IP khác), lấy mapped endpoint ── #
+        # Thử lần lượt các server dự phòng có host khác server chính để phát hiện Symmetric NAT.
+        for alt_host, alt_port in self.stun_servers:
+            if alt_host == server_host:
+                continue
+            result3 = _stun_request(sock, alt_host, alt_port, timeout=self.timeout)
             if result3:
                 pub_ip3, pub_port3 = result3
-                logger.debug(f"Test 3: endpoint từ alt server = {pub_ip3}:{pub_port3}")
-                if pub_port3 != pub_port1:
-                    # Port mapping khác nhau với mỗi server → Symmetric NAT
-                    logger.debug("Port mapping thay đổi → Symmetric NAT")
+                logger.debug(f"Test 3: endpoint từ {alt_host}:{alt_port} = {pub_ip3}:{pub_port3}")
+                if pub_ip3 != pub_ip1 or pub_port3 != pub_port1:
+                    # Ánh xạ IP hoặc port đổi theo đích đến → Symmetric NAT
+                    logger.debug("Public endpoint thay đổi theo đích → Symmetric NAT")
                     return NATType.SYMMETRIC, pub_ip1, pub_port1
-            # Nếu Test 3 thất bại, giả định không phải Symmetric (không đủ thông tin)
+                break
 
         # ── Test 4: CHANGE_REQUEST chỉ đổi port ───────────────────────── #
         result4 = _stun_request(

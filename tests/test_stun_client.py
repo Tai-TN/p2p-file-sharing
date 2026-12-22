@@ -336,6 +336,127 @@ class TestRunNATTests(unittest.TestCase):
         ])
         self.assertEqual(nat_type, NATType.RESTRICTED_CONE)
 
+    def test_symmetric_when_public_ips_differ(self):
+        """Test 3 trả về public IP khác (CGNAT đa IP) → SYMMETRIC."""
+        nat_type, _, _ = self._run([
+            ("5.5.5.5", 1000),
+            None,
+            ("5.5.5.6", 1000),
+        ])
+        self.assertEqual(nat_type, NATType.SYMMETRIC)
+
+
+class TestStunRequestChangeValidation(unittest.TestCase):
+    """Kiểm tra _stun_request xác minh địa chỉ nguồn phản hồi khi bật CHANGE_REQUEST."""
+
+    @staticmethod
+    def _build_reply_for(request_bytes: bytes, mapped_ip: str, mapped_port: int) -> bytes:
+        """Tạo STUN Binding Response khớp đúng transaction ID của request."""
+        txn_id = request_bytes[8:20]
+        return _make_stun_response(_make_xor_mapped_addr_attr(mapped_ip, mapped_port), txn_id=txn_id)
+
+    def test_change_ip_rejects_reply_from_same_ip(self):
+        """Server RFC 5389 bỏ qua CHANGE_REQUEST và trả từ cùng IP:port → phải trả None ngay."""
+        sent = []
+        mock_sock = MagicMock()
+
+        def fake_sendto(data, addr):
+            sent.append((data, addr))
+            return len(data)
+
+        def fake_recvfrom(_bufsize):
+            req, addr = sent[-1]
+            return self._build_reply_for(req, "115.76.54.203", 16141), addr
+
+        mock_sock.sendto.side_effect = fake_sendto
+        mock_sock.recvfrom.side_effect = fake_recvfrom
+
+        with patch("nat.stun_client.socket.gethostbyname", return_value="142.250.21.127"):
+            result = _stun_request(
+                mock_sock, "stun.l.google.com", 19302,
+                change_ip=True, change_port=True, timeout=0.5,
+            )
+
+        self.assertIsNone(result)
+        self.assertEqual(len(sent), 1, "Không lặp lại 3 lần khi server rõ ràng không đổi IP")
+
+    def test_change_port_rejects_reply_from_same_port(self):
+        """Server trả từ cùng port khi yêu cầu change_port=True → phải trả None ngay."""
+        sent = []
+        mock_sock = MagicMock()
+        mock_sock.sendto.side_effect = lambda data, addr: sent.append((data, addr)) or len(data)
+        mock_sock.recvfrom.side_effect = lambda _: (
+            self._build_reply_for(sent[-1][0], "116.110.166.194", 6881),
+            ("142.250.21.127", 19302),
+        )
+
+        with patch("nat.stun_client.socket.gethostbyname", return_value="142.250.21.127"):
+            result = _stun_request(
+                mock_sock, "stun.l.google.com", 19302,
+                change_ip=False, change_port=True, timeout=0.5,
+            )
+
+        self.assertIsNone(result)
+        self.assertEqual(len(sent), 1)
+
+    def test_change_ip_and_port_accepts_reply_from_different_endpoint(self):
+        """Server hỗ trợ RFC 3489 trả từ IP và port khác → chấp nhận kết quả."""
+        sent = []
+        mock_sock = MagicMock()
+        mock_sock.sendto.side_effect = lambda data, addr: sent.append((data, addr)) or len(data)
+        mock_sock.recvfrom.side_effect = lambda _: (
+            self._build_reply_for(sent[-1][0], "116.110.166.194", 6881),
+            ("198.51.100.2", 3479),
+        )
+
+        with patch("nat.stun_client.socket.gethostbyname", return_value="198.51.100.1"):
+            result = _stun_request(
+                mock_sock, "stun.rfc3489.test", 3478,
+                change_ip=True, change_port=True, timeout=0.5,
+            )
+
+        self.assertEqual(result, ("116.110.166.194", 6881))
+
+    def test_change_port_only_accepts_reply_from_different_port(self):
+        """Server hỗ trợ đổi port trả từ cùng IP nhưng port khác → chấp nhận kết quả."""
+        sent = []
+        mock_sock = MagicMock()
+        mock_sock.sendto.side_effect = lambda data, addr: sent.append((data, addr)) or len(data)
+        mock_sock.recvfrom.side_effect = lambda _: (
+            self._build_reply_for(sent[-1][0], "116.110.166.194", 6881),
+            ("198.51.100.1", 3479),
+        )
+
+        with patch("nat.stun_client.socket.gethostbyname", return_value="198.51.100.1"):
+            result = _stun_request(
+                mock_sock, "stun.rfc3489.test", 3478,
+                change_ip=False, change_port=True, timeout=0.5,
+            )
+
+        self.assertEqual(result, ("116.110.166.194", 6881))
+
+    def test_symmetric_detected_when_rfc5389_server_ignores_change_request(self):
+        """Mô phỏng STUN RFC 5389 thật (trả cùng IP:port cho CHANGE_REQUEST) + NAT đổi port → SYMMETRIC."""
+        dns = {"stun1.test": "198.51.100.1", "stun2.test": "198.51.100.2"}
+        port_by_server = {"198.51.100.1": 16141, "198.51.100.2": 22840}
+        sent = []
+        mock_sock = MagicMock()
+        mock_sock.sendto.side_effect = lambda data, addr: sent.append((data, addr)) or len(data)
+
+        def fake_recvfrom(_bufsize):
+            req, (ip, port) = sent[-1]
+            # Server RFC 5389 bỏ qua CHANGE_REQUEST, luôn trả từ đúng (ip, port) nhận được
+            return self._build_reply_for(req, "115.76.54.203", port_by_server[ip]), (ip, port)
+
+        mock_sock.recvfrom.side_effect = fake_recvfrom
+
+        client = STUNClient(stun_servers=[("stun1.test", 19302), ("stun2.test", 3478)], timeout=0.5)
+        with patch("nat.stun_client.socket.gethostbyname", side_effect=dns.get):
+            nat_type, pub_ip, pub_port = client._run_nat_tests(mock_sock, local_ip="192.168.2.56")
+
+        self.assertEqual(nat_type, NATType.SYMMETRIC)
+        self.assertEqual((pub_ip, pub_port), ("115.76.54.203", 16141))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
