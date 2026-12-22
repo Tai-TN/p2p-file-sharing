@@ -5,6 +5,7 @@ __pycache__/
 *.swp
 .DS_Store
 demo_workspace/
+.archify/
 build/
 dist/
 *.spec
