@@ -18,7 +18,7 @@ from nat.hole_punch import HolePunchManager
 from nat.udp_transfer import MAX_WINDOW, MIN_WINDOW, UDPTransfer, WINDOW
 from nat.relay import join_relay
 from peer.tracker_pool import (SignalHub, Tracker, format_tracker, merge_trackers,
-                               trackers_from_meta)
+                               trackers_from_meta, trackers_listed_in_meta)
 
 
 def get_local_ip() -> str:
@@ -220,7 +220,7 @@ class P2PClient:
         # Relay cần signaling ngay cả khi UDP/STUN bị chặn. Mở kênh tới mọi tracker để
         # tracker chính sập thì các tracker khác vẫn chuyển tiếp đục lỗ / lời mời relay.
         self._signal_channel = SignalHub(self._make_signal_channel)
-        self._signal_channel.ensure(self.trackers)
+        self._signal_channel.ensure(self.trackers, wait=True)
         connected = self._signal_channel.connected_trackers()
         if connected:
             print(f"[P2PClient {self.peer_id}] Signal channel: sẵn sàng "
@@ -536,6 +536,29 @@ class P2PClient:
         self._start_download_engine(info_hash)
         print(f"[P2PClient] Đã khởi động tải ngầm: {file_name}")
         return info_hash
+
+    def add_trackers(self, trackers: List[Tracker]) -> List[Tracker]:
+        """
+        Thêm tracker dự phòng (bỏ trùng, tối đa ``MAX_TRACKERS`` kể cả tracker chính) và
+        mở kênh signal tới chúng ngay.
+
+        Returns:
+            Các tracker thực sự được thêm mới.
+        """
+        before = list(self.trackers)
+        self.trackers = merge_trackers(before, trackers)
+        added = [t for t in self.trackers if t not in before]
+        if added and self._signal_channel is not None:
+            self._signal_channel.ensure(added)
+        return added
+
+    def learn_trackers_from_meta(self, meta: Dict) -> List[Tracker]:
+        """Tự học tracker dự phòng từ danh sách ``trackers`` của một meta vừa mở để tải."""
+        added = self.add_trackers(trackers_listed_in_meta(meta))
+        if added:
+            print(f"[P2PClient {self.peer_id}] Đã thêm tracker dự phòng từ file meta: "
+                  f"{', '.join(format_tracker(t) for t in added)}")
+        return added
 
     def _trackers_for(self, meta: Dict) -> List[Tracker]:
         """Tracker dùng cho một file: tracker của máy này trước, rồi tracker ghi trong meta."""

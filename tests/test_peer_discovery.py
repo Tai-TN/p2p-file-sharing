@@ -23,7 +23,7 @@ from peer.connection import PeerConnection
 from peer.peer_node import PeerNode
 from peer.pex import MAX_PEX_PEERS, PexManager, clean_peer
 from peer.tracker_pool import (TrackerPool, merge_trackers, parse_tracker,
-                               parse_tracker_list, trackers_from_meta)
+                               parse_tracker_list, trackers_from_meta, trackers_listed_in_meta)
 from peer.transfer_engine import TransferEngine
 from storage.metainfo import create_metainfo, save_metainfo
 from storage.piece_manager import PieceManager
@@ -71,6 +71,11 @@ class TrackerListTest(unittest.TestCase):
         self.assertEqual(trackers_from_meta(meta), [("a", 1), ("b", 2), ("c", 3)])
         self.assertEqual(trackers_from_meta({"tracker": "x:9"}), [("x", 9)])
         self.assertEqual(trackers_from_meta({}), [])
+
+    def test_learning_only_uses_new_trackers_list(self):
+        meta = {"tracker": "cu:1", "trackers": ["a:1", "b:2", "hong"]}
+        self.assertEqual(trackers_listed_in_meta(meta), [("a", 1), ("b", 2)])
+        self.assertEqual(trackers_listed_in_meta({"tracker": "cu:1"}), [])
 
     def test_trackers_for_prefers_alive_trackers_that_returned_the_peer(self):
         pool = TrackerPool([("t1", 1), ("t2", 2), ("t3", 3)])
@@ -356,6 +361,60 @@ class BackupTrackerTest(_SwarmCase):
         conn.attach_handshaken_socket(secure)
         self.assertTrue(all(conn.bitfield))
         conn.close()
+
+
+class LearnTrackersFromMetaTest(unittest.TestCase):
+    """Mở một meta có danh sách trackers để tải thì app tự thêm tracker dự phòng vào Cài đặt."""
+
+    def setUp(self):
+        from app.config import AppConfig
+        from app.log_buffer import LogBuffer
+        from app.peer_api import PeerApi
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.tracker, self.tport = start_tracker()
+        self.addCleanup(self.tracker.stop)
+        cfg = AppConfig(os.path.join(self.dir, "data"))
+        cfg.values.update(tracker_host="127.0.0.1", tracker_port=self.tport,
+                          listen_port=free_port(), auto_resume=False)
+        self.cfg = cfg
+        self.api = PeerApi(cfg, LogBuffer())
+        self.api._client.my_ip = "127.0.0.1"
+        self.api._start()
+        self.addCleanup(self.api._client.stop)
+
+    def _meta(self, extra):
+        src = os.path.join(self.dir, "f.bin")
+        with open(src, "wb") as f:
+            f.write(os.urandom(5000))
+        meta = create_metainfo(src, tracker_url=f"127.0.0.1:{self.tport}")
+        meta.update(extra)
+        path = os.path.join(self.dir, "f.meta.json")
+        save_metainfo(meta, path)
+        return path
+
+    def test_download_learns_backup_trackers_and_saves_settings(self):
+        backup = f"127.0.0.1:{free_port()}"
+        legacy = f"127.0.0.1:{free_port()}"
+        meta_path = self._meta({"tracker": legacy,
+                                "trackers": [f"127.0.0.1:{self.tport}", backup]})
+        started = time.monotonic()
+        r = self.api.download(meta_path, os.path.join(self.dir, "down"))
+        self.assertTrue(r["ok"], r)
+        self.assertLess(time.monotonic() - started, 3.0)   # tracker chết không làm đứng nút Tải
+        self.assertEqual(self.cfg["backup_trackers"], backup)
+        self.assertIn(parse_tracker(backup), self.api._client.trackers)
+        self.assertNotIn(parse_tracker(legacy), self.api._client.trackers)
+        self.assertIn(parse_tracker(backup), self.api._client._signal_channel.channels())
+        # Cài đặt đã lưu ra đĩa: mở lại app vẫn còn.
+        from app.config import AppConfig
+        self.assertEqual(AppConfig(os.path.join(self.dir, "data"))["backup_trackers"], backup)
+
+    def test_old_meta_teaches_nothing(self):
+        meta_path = self._meta({"tracker": f"127.0.0.1:{free_port()}"})
+        self.assertTrue(self.api.download(meta_path, os.path.join(self.dir, "down"))["ok"])
+        self.assertEqual(self.cfg["backup_trackers"], "")
+        self.assertEqual(self.api._client.trackers, [("127.0.0.1", self.tport)])
 
 
 if __name__ == "__main__":

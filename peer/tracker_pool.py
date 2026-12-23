@@ -77,6 +77,26 @@ def trackers_from_meta(meta: Dict[str, Any]) -> List[Tracker]:
     return merge_trackers(found)
 
 
+def trackers_listed_in_meta(meta: Dict[str, Any]) -> List[Tracker]:
+    """
+    Chỉ các tracker trong danh sách ``trackers`` (meta tạo bởi bản có tracker dự phòng).
+
+    Dùng để app tự học tracker dự phòng. Không học từ trường ``tracker`` cũ: meta cũ
+    thường mang địa chỉ tracker đã bỏ, học vào chỉ làm danh sách thêm tracker chết.
+    """
+    raw = meta.get("trackers")
+    if not isinstance(raw, list):
+        return []
+    found: List[Tracker] = []
+    for item in raw:
+        if isinstance(item, str):
+            try:
+                found.append(parse_tracker(item))
+            except ValueError:
+                continue
+    return merge_trackers(found)
+
+
 class TrackerPool:
     """
     Trạng thái sống/chết của từng tracker và peer nào do tracker nào trả về.
@@ -227,15 +247,25 @@ class SignalHub:
         self._channels: Dict[Tracker, Any] = {}
         self._stopped = False
 
-    def ensure(self, trackers: Iterable[Tracker]) -> None:
-        """Mở thêm kênh tới các tracker chưa có (kênh tự thử nối lại nếu tracker đang sập)."""
+    def ensure(self, trackers: Iterable[Tracker], wait: bool = False) -> None:
+        """
+        Mở thêm kênh tới các tracker chưa có (kênh tự thử nối lại nếu tracker đang sập).
+
+        Args:
+            wait: True thì chờ từng kênh kết nối xong (dùng lúc khởi động app); False thì
+                kết nối chạy nền để tracker chết không làm đứng giao diện tới vài giây.
+        """
         for tracker in trackers:
             with self._lock:
                 if self._stopped or tracker in self._channels or len(self._channels) >= MAX_TRACKERS:
                     continue
                 channel = self._factory(tracker)
                 self._channels[tracker] = channel
-            channel.start()
+            if wait:
+                channel.start()
+            else:
+                threading.Thread(target=channel.start, daemon=True,
+                                 name=f"signal-{format_tracker(tracker)}").start()
 
     def channels(self) -> Dict[Tracker, Any]:
         with self._lock:

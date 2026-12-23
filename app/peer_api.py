@@ -19,7 +19,7 @@ from app.log_buffer import LogBuffer
 from peer.client import P2PClient, STATE_PAUSED, check_tracker
 from storage.metainfo import collect_files, load_metainfo, path_total_size
 from storage.safe_path import UnsafeMetaError
-from peer.tracker_pool import parse_tracker_list
+from peer.tracker_pool import format_tracker, parse_tracker_list
 
 try:  # pywebview chỉ cần khi chạy app thật; test có thể import module này mà không cần nó.
     import webview
@@ -286,7 +286,21 @@ class PeerApi:
             info_hash = self._client.download_file(meta_path, target_dir)
         except Exception as e:
             return _err(f"Không bắt đầu tải được: {e}")
+        self._learn_trackers(meta_path)
         return _ok(info_hash=info_hash)
+
+    def _learn_trackers(self, meta_path: str) -> None:
+        """
+        Tự thêm tracker dự phòng ghi trong meta vào Cài đặt, để những file mình chia sẻ
+        sau này cũng mang đủ danh sách. Lỗi ở đây không ảnh hưởng tới việc tải.
+        """
+        try:
+            added = self._client.learn_trackers_from_meta(load_metainfo(meta_path))
+            if added:
+                backups = [format_tracker(t) for t in self._client.trackers[1:]]
+                self._cfg.update({"backup_trackers": ", ".join(backups)})
+        except Exception as exc:
+            print(f"[App] Không lưu được tracker dự phòng học từ meta: {exc}")
 
     # ── Điều khiển nhiệm vụ ───────────────────────────────────────────── #
 
