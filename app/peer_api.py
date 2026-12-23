@@ -25,6 +25,9 @@ except ImportError:  # pragma: no cover
     webview = None
 
 
+TRACKER_CHECK_INTERVAL = 30.0  # Giây giữa hai lần tự kiểm tra Tracker
+
+
 def _ok(**data) -> Dict[str, Any]:
     return {"ok": True, **data}
 
@@ -88,7 +91,8 @@ class PeerApi:
         """Kiểm tra Tracker định kỳ để thanh trạng thái luôn đúng, kể cả khi chưa có file nào."""
         while not self._closing:
             self._tracker_ok = check_tracker(self._client.tracker_host, self._client.tracker_port)
-            for _ in range(100):
+            next_check = time.monotonic() + TRACKER_CHECK_INTERVAL
+            while time.monotonic() < next_check:
                 if self._closing:
                     return
                 time.sleep(0.1)

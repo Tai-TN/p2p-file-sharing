@@ -15,6 +15,10 @@ const ui = {
 
 const $ = (sel) => document.querySelector(sel);
 
+const speeds = new SpeedHistory();
+const totalChart = new SpeedChart($("#chart-total"));
+const fileChart = new SpeedChart($("#chart-file"));
+
 /* ── Điều hướng ─────────────────────────────── */
 
 function showView(name) {
@@ -40,6 +44,7 @@ async function poll() {
   try {
     const st = await api("get_state", ui.lastLogId);
     ui.state = st;
+    recordSpeeds(st);
     if (st.logs.length) {
       ui.logs.push(...st.logs);
       if (ui.logs.length > 1000) ui.logs.splice(0, ui.logs.length - 1000);
@@ -59,7 +64,10 @@ function render() {
   if (!st) return;
   renderHeader(st);
   renderNotice(st);
-  if (ui.view === "files") renderFiles(st);
+  if (ui.view === "files") {
+    renderFiles(st);
+    renderCharts(st);
+  }
   if (ui.view === "share") renderJobs(st);
 }
 
@@ -159,6 +167,29 @@ function renderFiles(st) {
 
   const t = tasks.find((x) => x.info_hash === ui.selected);
   setHtml(detail, t ? renderDetail(t) : "");
+}
+
+/* Chỉ gọi từ poll() để các điểm trên biểu đồ cách đều nhau. */
+function recordSpeeds(st) {
+  if (!st.client) return;
+  const now = Date.now();
+  const keys = new Set(["total"]);
+  speeds.add("total", now, st.client.download_rate, st.client.upload_rate);
+  for (const t of st.client.tasks) {
+    keys.add(t.info_hash);
+    speeds.add(t.info_hash, now, t.download_rate, t.upload_rate);
+  }
+  speeds.keepOnly(keys);
+}
+
+function renderCharts(st) {
+  const task = st.client && st.client.tasks.find((t) => t.info_hash === ui.selected);
+  $("#chart-total").classList.toggle("hidden", !task);
+  $("#chart-file").classList.toggle("hidden", !task);
+  if (!task) return;
+  const now = Date.now();
+  totalChart.update("Tốc độ toàn app", speeds.get("total"), now);
+  fileChart.update(`Tốc độ: ${task.name}`, speeds.get(task.info_hash), now);
 }
 
 function renderDetail(t) {
@@ -293,7 +324,7 @@ function renderJobs(st) {
       const label = j.stage === "verify" ? "Đang kiểm tra file nguồn (SHA-256)…" : "Đang tính SHA-256 từng mảnh…";
       return `<div class="card">
         <div class="card-head"><div class="card-title">${icon("file")}<span>${esc(j.name)}</span><span class="muted small">· ${fmtBytes(j.size)}</span></div></div>
-        <div class="kv"><span>Kích thước mảnh</span><span>512 KB${j.total ? ` → ${j.total} mảnh` : ""}</span></div>
+        <div class="kv"><span>Số mảnh</span><span>${j.total || "…"}</span></div>
         <div class="small sec mt">${label}</div>
         <div class="bar" style="margin-top:4px"><div style="width:${pct}%"></div></div>
         <div class="tiny muted" style="margin-top:4px">${j.done} / ${j.total || "?"} mảnh</div>
@@ -566,6 +597,8 @@ $("#btn-clear-logs").addEventListener("click", async () => {
   ui.logs = [];
   renderLogs();
 });
+
+window.addEventListener("resize", render);
 
 fillIcons();
 setupDragHighlight();

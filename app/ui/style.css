@@ -172,6 +172,20 @@ h3 { font-size: 13px; }
 .empty h3 { color: var(--text); margin-bottom: 4px; }
 .empty .actions { display: flex; gap: 8px; justify-content: center; margin-top: 14px; }
 
+/* ── Biểu đồ tốc độ ──────────────────────────── */
+#chart-total { margin-bottom: 14px; }
+.chart .card-head { flex-wrap: nowrap; }
+.chart-legend { display: flex; gap: 16px; flex: none; }
+.chart-legend b { display: inline-block; min-width: 68px; color: var(--text); font-weight: 600; }
+.chart-plot { position: relative; }
+.chart-plot canvas { display: block; width: 100%; height: 130px; }
+.line-key { display: inline-block; width: 18px; margin-right: 6px; vertical-align: middle; border-top: 2px solid var(--accent-bar); }
+.line-key.up { border-top: 2px dashed var(--ok-bar); }
+.chart-tip {
+  position: absolute; top: 8px; padding: 6px 10px; border: 1px solid var(--line-strong); border-radius: var(--radius);
+  background: var(--bg); font-size: 12px; white-space: nowrap; pointer-events: none;
+}
+
 /* ── Kéo thả ─────────────────────────────────── */
 .drop {
   border: 1.5px dashed #b5d4f4; background: #f6fafe; border-radius: 10px;
