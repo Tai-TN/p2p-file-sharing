@@ -3,6 +3,8 @@ import json
 import hashlib
 from typing import Dict, Any, Callable, Optional
 
+from protocol.messages import MAX_PIECES
+
 def choose_piece_length(file_size: int) -> int:
     """
     Chọn kích thước mảnh theo dung lượng file để số mảnh không quá nhiều.
@@ -34,6 +36,8 @@ def create_metainfo(file_path: str, piece_length: Optional[int] = None, tracker_
         piece_length = choose_piece_length(file_size)
     file_name = os.path.basename(file_path)
     total_pieces = (file_size + piece_length - 1) // piece_length
+    if total_pieces > MAX_PIECES:
+        raise ValueError(f"File quá lớn: cần {total_pieces} mảnh, tối đa {MAX_PIECES} mảnh")
 
     pieces = []
     with open(file_path, "rb") as f:

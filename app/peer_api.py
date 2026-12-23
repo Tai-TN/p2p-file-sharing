@@ -221,6 +221,8 @@ class PeerApi:
             try:
                 info_hash = self._client.share_file(path, meta_path, progress_cb=progress)
             except ValueError:
+                if not os.path.exists(meta_path):
+                    raise  # Lỗi khi tạo metadata (ví dụ file quá lớn), băm lại cũng vô ích
                 # Metadata cũ cùng kích thước nhưng nội dung khác → băm lại một lần.
                 os.remove(meta_path)
                 info_hash = self._client.share_file(path, meta_path, progress_cb=progress)

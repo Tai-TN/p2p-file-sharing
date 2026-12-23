@@ -7,7 +7,7 @@ import time
 from typing import Callable, Dict, List, Optional
 
 from protocol.auth import connect_tracker
-from protocol.messages import MessageType, create_get_peers_msg, recv_msg, send_msg
+from protocol.messages import MessageType, create_get_peers_msg, recv_msg, send_msg, unpack_bitfield
 from storage.metainfo import create_metainfo, save_metainfo, load_metainfo
 from storage.piece_manager import PieceManager
 from peer.peer_node import PeerNode
@@ -680,7 +680,10 @@ class P2PClient:
                 with open(progress_file, "r") as f:
                     data = json.load(f)
                 if data.get("info_hash") == info_hash:
-                    bf = data.get("bitfield") or []
+                    if "bitfield_hex" in data:
+                        bf = unpack_bitfield(bytes.fromhex(data["bitfield_hex"]), len(info["pieces"]))
+                    else:  # File tiến độ của bản cũ: danh sách true/false
+                        bf = data.get("bitfield") or []
                     if bf:
                         resume_progress = round(sum(1 for b in bf if b) * 100.0 / len(bf), 1)
             except Exception:

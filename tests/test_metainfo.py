@@ -43,6 +43,12 @@ class CreateMetainfoTest(unittest.TestCase):
         self.assertEqual(info["piece_length"], 100_000)
         self.assertEqual(len(info["pieces"]), 6)
 
+    def test_file_with_too_many_pieces_is_rejected(self):
+        with open(self.source, "wb") as f:
+            f.truncate(1_048_577)
+        with self.assertRaisesRegex(ValueError, "quá lớn"):
+            create_metainfo(self.source, piece_length=1)
+
 
 if __name__ == "__main__":
     unittest.main()

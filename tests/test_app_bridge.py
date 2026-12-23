@@ -4,10 +4,13 @@ import os
 import shutil
 import socket
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
 from app.config import AppConfig
 from app.log_buffer import LogBuffer, TeeStream, classify
+from app.peer_api import PeerApi
 from app.tracker_api import TrackerApi
 
 
@@ -58,6 +61,23 @@ class LogBufferTest(unittest.TestCase):
         lines = buf.since(0)
         self.assertEqual([l["text"] for l in lines], ["dòng 1", "dòng 2"])
         self.assertEqual(buf.since(lines[0]["id"])[0]["text"], "dòng 2")
+
+
+class ShareJobTest(unittest.TestCase):
+    def test_too_large_file_shows_the_real_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "big.bin")
+            with open(source, "wb") as f:
+                f.truncate(256 * 1024 + 1)  # 2 mảnh
+            api = PeerApi(AppConfig(tmp), LogBuffer())
+            with patch("storage.metainfo.MAX_PIECES", 1):
+                self.assertTrue(api.share(source)["ok"])
+                deadline = time.time() + 5
+                while api.get_state()["jobs"][0]["state"] == "running" and time.time() < deadline:
+                    time.sleep(0.02)
+            job = api.get_state()["jobs"][0]
+            self.assertEqual(job["state"], "error")
+            self.assertIn("quá lớn", job["error"])
 
 
 class TrackerApiTest(unittest.TestCase):

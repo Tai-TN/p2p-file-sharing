@@ -46,6 +46,8 @@ File: [protocol/messages.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-shari
   - Với `PIECE` có `data` dạng `bytes`/`bytearray`: gửi frame nhị phân **`[4B length][0x01][4B piece_index][raw bytes]`**, giảm 25% băng thông so với Base64 và gửi tách header/payload để tránh copy thừa.
   - Các thông điệp còn lại (bao gồm `PIECE` JSON cũ): đóng gói JSON UTF-8 với **4-byte length prefix**; kiểm tra `piece_index` và giới hạn `MAX_MESSAGE_BYTES`.
 - **`recv_msg(sock) -> dict`**: Đọc length prefix, chặn frame quá 2 MiB; nhận diện byte tag `0x01` để giải mã Binary `PIECE` (trả `data` dạng `bytes`) và vẫn tương thích ngược với `PIECE` JSON Base64 cũ. Ném exception nếu EOF, timeout, header hoặc JSON sai.
+- **`BINARY_BITFIELD_TAG = 0x02`**: `send_msg` gửi `BITFIELD` theo frame **`[4B length][0x02][4B tổng số mảnh][1 bit/mảnh]`** (mảnh 0 là bit cao nhất của byte đầu, bit thừa bằng 0); `recv_msg` trả lại danh sách `bool`. Frame sai độ dài, có bit thừa khác 0 hoặc vượt `MAX_PIECES` (1.048.576 mảnh) bị từ chối. Vẫn đọc được `BITFIELD` JSON của bản cũ, nhưng bản cũ không đọc được frame `0x02` nên không tải được từ bản mới qua TCP trực tiếp và relay.
+- **`pack_bitfield()`** & **`unpack_bitfield()`**: Nén và giải nén danh sách `bool` thành 1 bit/mảnh.
 
 ### 1.2. Danh sách Message Builders
 
@@ -169,7 +171,7 @@ File: [peer/transfer_engine.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-sh
 - Vòng lặp vô tận ngủ 20 giây một lần (`time.sleep(20)`), gọi `_announce_to_tracker()` và cập nhật danh sách các máy mới qua `_update_peer_connections()`.
 
 #### 🔹 `_update_peer_connections(peers_list)`
-- Duyệt qua danh sách máy nhận từ Tracker. Mở kết nối socket TCP tới các máy mới chưa có trong `connected_peers`, gửi `HANDSHAKE` và nhận tin nhắn `BITFIELD` để cập nhật vào `connected_peers[p_id]`.
+- Duyệt qua danh sách máy nhận từ Tracker. Mở kết nối socket TCP tới các máy mới chưa có trong `connected_peers`, gửi `HANDSHAKE` và nhận tin nhắn `BITFIELD` để cập nhật vào `connected_peers[p_id]`. Peer gửi `BITFIELD` khác số mảnh trong metadata bị từ chối.
 
 #### 🔹 `_worker_loop(worker_id: int)`
 - **Vòng lặp của từng luồng Worker**:
@@ -192,7 +194,7 @@ File: [peer/transfer_engine.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-sh
 - **Khôi phục tiến độ (`_load_progress()`)**: Bỏ qua bước băm SHA-256 trên file mới 0 byte khi không có `.progress.json` và file chưa tồn tại từ trước; khi resume luôn xác minh lại SHA-256 trên đĩa.
 
 #### 🔹 `_save_progress()` & `_remove_progress_file()`
-- Ghi đĩa file `.progress.json` chứa `info_hash` và mảng `bitfield` phục vụ việc Resume download khi tạm ngắt chương trình.
+- Ghi đĩa file `.progress.json` chứa `info_hash`, `num_pieces` và `bitfield_hex` (1 bit/mảnh, viết dạng hex) để giao diện hiện phần trăm đã tải. `preview_meta()` vẫn đọc được danh sách `bitfield` của bản cũ.
 
 #### 🔹 `stop()`
 - Dừng `is_running = False` và đóng toàn bộ các kết nối socket trong `connected_peers`.

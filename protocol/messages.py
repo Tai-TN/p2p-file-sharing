@@ -8,6 +8,11 @@ MAX_MESSAGE_BYTES = 2 * 1024 * 1024
 BINARY_PIECE_TAG = 0x01
 # Định dạng frame PIECE nhị phân: [4B msg_len][1B tag=0x01][4B piece_index][raw bytes]
 _BINARY_PIECE_HEADER = struct.Struct(">IBI")
+BINARY_BITFIELD_TAG = 0x02
+# Chặn một frame nhỏ bắt bên nhận dựng danh sách khổng lồ; tương ứng file 1 TiB với mảnh 1 MiB.
+MAX_PIECES = 1024 * 1024
+# Định dạng frame BITFIELD: [4B msg_len][1B tag=0x02][4B tổng số mảnh][1 bit/mảnh]
+_BINARY_BITFIELD_HEADER = struct.Struct(">IBI")
 
 class MessageType(str, Enum):
     AUTH_CHALLENGE = "AUTH_CHALLENGE"
@@ -76,6 +81,29 @@ def enable_tcp_nodelay(sock: socket.socket) -> None:
         pass
 
 
+def pack_bitfield(bits: List[bool]) -> bytes:
+    """Nén danh sách bool thành 1 bit/mảnh; mảnh 0 là bit cao nhất của byte đầu tiên."""
+    packed = bytearray((len(bits) + 7) // 8)
+    for index, owned in enumerate(bits):
+        if owned:
+            packed[index // 8] |= 0b10000000 >> (index % 8)
+    return bytes(packed)
+
+
+def unpack_bitfield(data: bytes, count: int) -> List[bool]:
+    """
+    Giải nén ``count`` mảnh từ dữ liệu do ``pack_bitfield`` tạo ra.
+
+    Raises:
+        ValueError: Nếu số mảnh quá lớn, sai số byte hoặc có bit thừa khác 0.
+    """
+    if count > MAX_PIECES or len(data) != (count + 7) // 8:
+        raise ValueError("Độ dài BITFIELD không hợp lệ")
+    if count % 8 and data[-1] & (0xFF >> (count % 8)):
+        raise ValueError("Bit thừa trong BITFIELD phải bằng 0")
+    return [bool(data[index // 8] & (0b10000000 >> (index % 8))) for index in range(count)]
+
+
 def send_msg(sock, payload: Dict[str, Any]) -> bool:
     """
     Gửi 1 thông điệp có Length-prefix framing 4 byte qua socket.
@@ -116,6 +144,14 @@ def send_msg(sock, payload: Dict[str, Any]) -> bool:
             sock.sendall(data)
         return True
 
+    if payload.get("type") == MessageType.BITFIELD.value:
+        bits = payload["bitfield"]
+        if len(bits) > MAX_PIECES:
+            raise ValueError(f"BITFIELD vượt giới hạn {MAX_PIECES} mảnh")
+        packed = pack_bitfield(bits)
+        sock.sendall(_BINARY_BITFIELD_HEADER.pack(5 + len(packed), BINARY_BITFIELD_TAG, len(bits)) + packed)
+        return True
+
     raw_json = json.dumps(payload).encode('utf-8')
     if not 0 < len(raw_json) <= MAX_MESSAGE_BYTES:
         raise ValueError("Message vượt giới hạn 2 MiB")
@@ -154,6 +190,14 @@ def recv_msg(sock) -> Dict[str, Any]:
             "type": MessageType.PIECE.value,
             "piece_index": piece_index,
             "data": raw[5:],
+        }
+    if raw[0] == BINARY_BITFIELD_TAG:
+        if len(raw) < 5:
+            raise ValueError("Frame BITFIELD nhị phân không hợp lệ")
+        count = struct.unpack_from(">I", raw, 1)[0]
+        return {
+            "type": MessageType.BITFIELD.value,
+            "bitfield": unpack_bitfield(raw[5:], count),
         }
     try:
         message = json.loads(raw.decode('utf-8'))

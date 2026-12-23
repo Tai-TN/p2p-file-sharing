@@ -1,4 +1,5 @@
 """Kiểm thử các API của P2PClient phục vụ giao diện: snapshot, preview, tạm dừng / tiếp tục / gỡ."""
+import json
 import os
 import shutil
 import socket
@@ -124,6 +125,50 @@ class ClientUiApiTest(unittest.TestCase):
         self.assertTrue(leecher.remove_task(info_hash, delete_file=True))
         self.assertEqual(leecher.snapshot()["tasks"], [])
         self.assertTrue(wait_until(lambda: not os.path.exists(target), timeout=3))
+
+    def _saved_meta(self):
+        meta = create_metainfo(self.source, tracker_url=f"127.0.0.1:{self.tracker_port}")
+        meta_path = os.path.join(self.tmp, "data.bin.meta.json")
+        save_metainfo(meta, meta_path)
+        dl_dir = os.path.join(self.tmp, "downloads")
+        os.makedirs(dl_dir)
+        return meta["info_hash"], meta_path, dl_dir
+
+    def test_preview_reads_new_and_old_progress_files(self):
+        info_hash, meta_path, dl_dir = self._saved_meta()
+        client = self._client("peer_preview")
+        # File có 5 mảnh; c0 = 11000 (000 là bit thừa).
+        cases = [
+            ("mới", {"num_pieces": 5, "bitfield_hex": "c0"}, 40.0),
+            ("cũ", {"bitfield": [True, True, False, False, False]}, 40.0),
+            ("sai độ dài", {"num_pieces": 5, "bitfield_hex": "c000"}, None),
+            ("không phải hex", {"num_pieces": 5, "bitfield_hex": "zz"}, None),
+        ]
+        for name, fields, expected in cases:
+            with self.subTest(name):
+                with open(os.path.join(dl_dir, "data.bin.progress.json"), "w") as f:
+                    json.dump({"info_hash": info_hash, **fields}, f)
+                self.assertEqual(client.preview_meta(meta_path, dl_dir)["resume_progress"], expected)
+
+    def test_paused_download_saves_compact_progress(self):
+        _, meta_path, dl_dir = self._saved_meta()
+        # Trên đĩa đã có sẵn 2 mảnh đầu đúng, phần còn lại rỗng.
+        with open(self.source, "rb") as f:
+            first_two = f.read(2 * 256 * 1024)
+        target = os.path.join(dl_dir, "data.bin")
+        with open(target, "wb") as f:
+            f.write(first_two)
+            f.truncate(os.path.getsize(self.source))
+
+        client = self._client("peer_partial")
+        info_hash = client.download_file(meta_path, dl_dir)
+        self.assertTrue(wait_until(lambda: client.snapshot()["tasks"][0]["have_pieces"] == 2))
+        self.assertTrue(client.pause_task(info_hash))
+
+        with open(target + ".progress.json") as f:
+            saved = json.load(f)
+        self.assertEqual((saved["num_pieces"], saved["bitfield_hex"]), (5, "c0"))
+        self.assertEqual(client.preview_meta(meta_path, dl_dir)["resume_progress"], 40.0)
 
 
 if __name__ == "__main__":
