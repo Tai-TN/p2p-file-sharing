@@ -96,7 +96,7 @@ Khi truyền dữ liệu file nhị phân qua giao thức JSON:
 ## 4. ⚙️ KIẾN TRÚC & CÁC THÀNH PHẦN CỐT LÕI
 
 ### 4.1. Metadata & Piece Storage (`storage/`)
-- **Kích thước mảnh chuẩn (`DEFAULT_PIECE_LENGTH`):** `512 KB` (524,288 bytes).
+- **Kích thước mảnh (`choose_piece_length`):** tự chọn theo dung lượng file: `256 KiB` (đến 256 MiB), `512 KiB` (đến 1 GiB), `1 MiB` (trên 1 GiB). Kích thước đã chọn được ghi trong `.meta.json`.
 - **`info_hash`:** Băm SHA-256 từ canonical JSON của cấu trúc info (`name`, `file_size`, `piece_length`, `pieces`). Định danh duy nhất cho file trong toàn mạng.
 - **Cấp phát đĩa (`Pre-allocation`):** `PieceManager` dùng `truncate(file_size)` để giữ trước khoảng trống đĩa, tránh phân mảnh và lỗi thiếu dung lượng giữa chừng.
 - **Ghi không theo thứ tự (`Out-of-order writes`):** Ghi trực tiếp vào vị trí `offset = piece_index * piece_length` bằng lệnh `seek()` kết hợp `threading.Lock()`.

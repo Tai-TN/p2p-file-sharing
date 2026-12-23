@@ -57,7 +57,8 @@ File: [protocol/messages.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-shari
 
 ### 2.1. Module Metainfo File (`storage/metainfo.py`)
 
-- **`create_metainfo(file_path, piece_length=512KB, tracker_url) -> dict`**: Đọc file gốc, chia thành các chunk 512KB, tính mã băm SHA-256 từng mảnh và mã băm định danh duy nhất `info_hash` cho file.
+- **`choose_piece_length(file_size) -> int`**: Chọn kích thước mảnh theo dung lượng file: đến 256 MiB dùng 256 KiB, đến 1 GiB dùng 512 KiB, lớn hơn dùng 1 MiB.
+- **`create_metainfo(file_path, piece_length=None, tracker_url) -> dict`**: Đọc file gốc, chia thành các mảnh (tự chọn kích thước nếu `piece_length` để trống), tính mã băm SHA-256 từng mảnh và mã băm định danh duy nhất `info_hash` cho file.
 - **`save_metainfo()`** & **`load_metainfo()`**: Đọc/ghi file `.meta.json`.
 
 ### 2.2. Module PieceManager (`storage/piece_manager.py`)
