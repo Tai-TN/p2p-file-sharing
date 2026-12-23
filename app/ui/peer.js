@@ -257,7 +257,7 @@ function renderDetail(t) {
   }
 
   if (t.upload_peers.length && t.state !== "paused") {
-    const CHOKE = { unchoked: ["Unchoke", "green"], optimistic: ["Optimistic", "amber"], choked: ["Choke", "gray"] };
+    const CHOKE = { unchoked: ["Unchoke", "green"], optimistic: ["Optimistic", "amber"], choked: ["Choke", "gray"], udp: ["UDP", "blue"] };
     body += peerTable(t.state === "seeding" ? `Peer đang tải từ bạn (${t.upload_peers.length})` : `Peer đang tải từ bạn (${t.upload_peers.length})`,
       ["Peer", "Tốc độ", "Đã gửi", "Trạng thái"],
       t.upload_peers.map((p) => {

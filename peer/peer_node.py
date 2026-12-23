@@ -87,6 +87,7 @@ class PeerNode:
         self._file_upload_meters: Dict[Tuple[str, str], RateMeter] = {}
         self._file_upload_total: Dict[str, RateMeter] = {}
         self._file_peers: Dict[str, Dict[str, Dict]] = {}
+        self._udp_peer_ips: Dict[str, str] = {}  # peer_id -> IP của peer tải qua UDP
 
     # ── Quản lý file ──────────────────────────────────────────────────── #
 
@@ -407,6 +408,12 @@ class PeerNode:
         meter.add(byte_count)
         total.add(byte_count)
 
+    def record_udp_upload(self, info_hash: str, peer_id: str, ip: str, byte_count: int) -> None:
+        """Ghi nhận mảnh gửi qua UDP để giao diện hiện tốc độ và peer đang tải."""
+        with self._stats_lock:
+            self._udp_peer_ips[peer_id] = ip
+        self._record_upload_stats(info_hash, peer_id, byte_count)
+
     def file_upload_rate(self, info_hash: str) -> float:
         """Tốc độ upload hiện tại (byte/giây) của riêng một file."""
         with self._stats_lock:
@@ -425,7 +432,16 @@ class PeerNode:
         with self._stats_lock:
             peers = {p: dict(v) for p, v in self._file_peers.get(info_hash, {}).items()}
             meters = {p: self._file_upload_meters.get((info_hash, p)) for p in peers}
+            # UDP không có kết nối để theo dõi: coi là đang tải khi vừa nhận mảnh gần đây.
+            udp_peers = [(p, self._udp_peer_ips[p], meter)
+                         for (file_hash, p), meter in self._file_upload_meters.items()
+                         if file_hash == info_hash and p in self._udp_peer_ips and p not in peers]
         result = []
+        for p_id, ip, meter in udp_peers:
+            rate = meter.rate()
+            if rate > 0:
+                result.append({"peer_id": p_id, "ip": ip, "rate": rate,
+                               "sent": meter.total, "choke_state": "udp"})
         for p_id, info in peers.items():
             meter = meters.get(p_id)
             if p_id in optimistic:

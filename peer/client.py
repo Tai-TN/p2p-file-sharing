@@ -131,6 +131,8 @@ class P2PClient:
         self._udp_transfer = (UDPTransfer(self._hole_punch_mgr,
                                           self.node.get_piece_manager, window=udp_window)
                               if transport in ("auto", "udp") else None)
+        if self._udp_transfer is not None:
+            self._udp_transfer.on_upload_stats = self._on_udp_upload
         self.udp_candidates: List[Dict] = []
 
         # Bảng nhiệm vụ: { info_hash: task_dict }
@@ -324,6 +326,12 @@ class P2PClient:
 
         t = threading.Thread(target=_punch_worker, daemon=True, name=f"punch-{peer_id}")
         t.start()
+
+    def _on_udp_upload(self, stats: Dict) -> None:
+        """Ghi nhận mảnh vừa gửi xong qua UDP; đường này không đi qua PeerNode như TCP và relay."""
+        if stats["bytes"]:
+            peer_id = self._hole_punch_mgr.get_peer_id(stats["addr"]) or stats["peer"]
+            self.node.record_udp_upload(stats["info_hash"], peer_id, stats["addr"][0], stats["bytes"])
 
     def _on_punch_failed(self, reason: str) -> None:
         """Callback khi Tracker báo hole punch thất bại."""

@@ -321,6 +321,12 @@ class HolePunchManager:
         with self._inboxes_lock:
             return self._connected_endpoints.get(peer_id)
 
+    def get_peer_id(self, addr: Tuple[str, int]) -> Optional[str]:
+        """Tìm peer_id theo địa chỉ UDP đã đục lỗ thành công."""
+        with self._inboxes_lock:
+            return next((peer_id for peer_id, endpoint in self._connected_endpoints.items()
+                         if endpoint == addr), None)
+
     def has_endpoint(self, addr: Tuple[str, int]) -> bool:
         with self._inboxes_lock:
             return addr in self._connected_endpoints.values()
