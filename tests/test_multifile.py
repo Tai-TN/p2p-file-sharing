@@ -194,6 +194,24 @@ class MultiFileStorageTest(unittest.TestCase):
         leech.close()
         self.assertEqual(tree_digest(target), tree_digest(many))
 
+    def test_seeding_read_only_files(self):
+        # Tệp chỉ đọc (như .git/objects) vẫn phải gửi được: bên chia sẻ không cần quyền ghi.
+        import stat
+        for dirpath, _, filenames in os.walk(self.src):
+            for name in filenames:
+                os.chmod(os.path.join(dirpath, name), stat.S_IREAD)
+        self.addCleanup(lambda: [os.chmod(os.path.join(d, f), stat.S_IREAD | stat.S_IWRITE)
+                                 for d, _, fs in os.walk(self.src) for f in fs])
+        meta = create_metainfo(self.src, piece_length=PIECE)
+        seed = self._pm(self.src, meta)
+        seed.verify_all_pieces()
+        self.assertTrue(seed.is_complete())
+        target = os.path.join(self.dir, "down", "TaiLieu")
+        leech = self._pm(target, meta)
+        self._copy_all(seed, leech)
+        leech.close()
+        self.assertTrue(leech.is_complete())
+
     def test_delete_data_removes_only_meta_files(self):
         meta = create_metainfo(self.src, piece_length=PIECE)
         target = os.path.join(self.dir, "down", "TaiLieu")

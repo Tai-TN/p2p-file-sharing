@@ -13,9 +13,11 @@ from protocol.messages import (
     create_piece_msg,
     create_choke_msg,
     create_unchoke_msg,
+    create_pex_msg,
 )
 from protocol.secure import SecureChannel, new_keypair
 from .choking import ChokingManager
+from .pex import PexManager
 from .stats import RateMeter
 
 
@@ -88,6 +90,37 @@ class PeerNode:
         self._file_upload_meters: Dict[Tuple[str, str], RateMeter] = {}
         self._file_upload_total: Dict[str, RateMeter] = {}
         self._file_peers: Dict[str, Dict[str, Dict]] = {}
+
+        # Danh sách peer biết được theo từng file (PEX), dùng chung với TransferEngine.
+        self._pex: Dict[str, PexManager] = {}
+        self._pex_lock = threading.Lock()
+
+    # ── PEX ───────────────────────────────────────────────────────────── #
+
+    def pex_for(self, info_hash: str) -> PexManager:
+        """PexManager của một file; TransferEngine và PeerNode của cùng máy dùng chung."""
+        with self._pex_lock:
+            manager = self._pex.get(info_hash)
+            if manager is None:
+                manager = PexManager(self.peer_id)
+                self._pex[info_hash] = manager
+            return manager
+
+    def _handle_pex(self, conn, msg: Dict, info_hash: str, remote_peer_id: str,
+                    addr: Tuple[str, int], via_relay: bool) -> None:
+        """
+        Trả lời một yêu cầu PEX: ghi nhận danh sách bên kia gửi, gửi lại danh sách của mình.
+        Peer hỏi dày quá ``MIN_REQUEST_INTERVAL`` thì bị bỏ qua (chống spam).
+        """
+        pex = self.pex_for(info_hash)
+        if not pex.allow_request_from(remote_peer_id):
+            return
+        pex.add_from_pex(msg.get("peers"))
+        port = msg.get("port")
+        if not via_relay and port:
+            # Biết IP thật của bên hỏi từ socket, cổng do bên hỏi tự báo.
+            pex.add_direct({"peer_id": remote_peer_id, "ip": addr[0], "port": port})
+        self._send(conn, create_pex_msg(pex.peers_to_share(exclude=remote_peer_id)))
 
     # ── Quản lý file ──────────────────────────────────────────────────── #
 
@@ -331,6 +364,9 @@ class PeerNode:
 
                 elif req_type == MessageType.KEEP_ALIVE.value:
                     pass  # Không làm gì, chỉ để giữ kết nối sống
+
+                elif req_type == MessageType.PEX.value:
+                    self._handle_pex(conn, req, info_hash, remote_peer_id, addr, via_relay)
 
         except (EOFError, OSError, socket.timeout):
             pass  # Peer ngắt kết nối / timeout bình thường

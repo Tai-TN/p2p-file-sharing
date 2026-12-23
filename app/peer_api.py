@@ -19,6 +19,7 @@ from app.log_buffer import LogBuffer
 from peer.client import P2PClient, STATE_PAUSED, check_tracker
 from storage.metainfo import collect_files, load_metainfo, path_total_size
 from storage.safe_path import UnsafeMetaError
+from peer.tracker_pool import parse_tracker_list
 
 try:  # pywebview chỉ cần khi chạy app thật; test có thể import module này mà không cần nó.
     import webview
@@ -32,6 +33,15 @@ def _ok(**data) -> Dict[str, Any]:
 
 def _err(message: str) -> Dict[str, Any]:
     return {"ok": False, "error": message}
+
+
+def _backup_trackers(config) -> list:
+    """Danh sách tracker dự phòng trong cấu hình; mục sai định dạng thì bỏ qua cả danh sách."""
+    try:
+        return parse_tracker_list(config["backup_trackers"])
+    except ValueError as exc:
+        print(f"[App] Bỏ qua tracker dự phòng: {exc}")
+        return []
 
 
 class PeerApi:
@@ -53,6 +63,7 @@ class PeerApi:
             listen_port=config["listen_port"],
             tracker_host=config["tracker_host"],
             tracker_port=config["tracker_port"],
+            backup_trackers=_backup_trackers(config),
             regular_slots=config["regular_slots"],
             optimistic_slots=config["optimistic_slots"],
             choking_interval=float(config["choking_interval"]),
@@ -88,7 +99,8 @@ class PeerApi:
     def _tracker_watch_loop(self) -> None:
         """Kiểm tra Tracker định kỳ để thanh trạng thái luôn đúng, kể cả khi chưa có file nào."""
         while not self._closing:
-            self._tracker_ok = check_tracker(self._client.tracker_host, self._client.tracker_port)
+            # "Ổn" khi ít nhất một tracker (chính hoặc dự phòng) trả lời.
+            self._tracker_ok = any(check_tracker(host, port) for host, port in self._client.trackers)
             for _ in range(100):
                 if self._closing:
                     return

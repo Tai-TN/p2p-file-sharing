@@ -44,6 +44,7 @@ class MessageType(str, Enum):
     UNCHOKE = "UNCHOKE"
     INTERESTED = "INTERESTED"
     NOT_INTERESTED = "NOT_INTERESTED"
+    PEX = "PEX"  # Trao đổi danh sách peer (Peer Exchange), hỏi–đáp trên kết nối riêng
 
 def recv_exact(sock, num_bytes: int) -> bytes:
     """
@@ -263,6 +264,19 @@ def create_handshake_msg(info_hash: str, peer_id: str, pubkey: str = "") -> Dict
     }
     if pubkey:
         msg["pubkey"] = pubkey
+    return msg
+
+def create_pex_msg(peers: list, port: int = 0) -> Dict[str, Any]:
+    """
+    Thông điệp PEX: danh sách peer mình biết trong cùng swarm.
+
+    Args:
+        peers: các mục ``{peer_id, ip, port, udp_port, public_ip, left}``.
+        port: cổng TCP lắng nghe của bên gửi (0 nếu là thông điệp trả lời).
+    """
+    msg: Dict[str, Any] = {"type": MessageType.PEX.value, "peers": peers}
+    if port:
+        msg["port"] = port
     return msg
 
 def create_bitfield_msg(bitfield: list) -> Dict[str, Any]:

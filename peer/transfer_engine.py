@@ -24,6 +24,8 @@ from .selection import choose_next_piece
 from .connection import PeerConnection
 from .peer_selector import PeerSelector
 from .stats import RateMeter
+from .pex import PexManager, valid_peer_address
+from .tracker_pool import Tracker, TrackerPool, format_tracker
 from nat.stun_client import STUNClient, NATInfo, NATType
 from nat.relay import open_relay
 from protocol.auth import connect_tracker
@@ -42,6 +44,7 @@ class TransferEngine:
     DIRECT_PROBE_TIMEOUT = 20.0
     DIRECT_TCP_PROBE_TIMEOUT = 2.0
     TCP_PIPELINE_DEPTH = 4
+    PEX_CONNECT_TIMEOUT = 2.0   # Giây; kết nối riêng để hỏi PEX nên ngắn, không chặn ANNOUNCE lâu
     _PRIVATE_LAN_NETWORKS = (
         ipaddress.IPv4Network("10.0.0.0/8"),
         ipaddress.IPv4Network("172.16.0.0/12"),
@@ -55,7 +58,9 @@ class TransferEngine:
                  nat_info: Optional[NATInfo] = None,
                  signal_channel: Optional[Any] = None,
                  transport: str = "tcp", udp_transfer: Optional[Any] = None,
-                 udp_parallel: int = 4, strategy: str = "rarest_first"):
+                 udp_parallel: int = 4, strategy: str = "rarest_first",
+                 trackers: Optional[List[Tracker]] = None,
+                 pex: Optional[PexManager] = None):
         if not isinstance(udp_parallel, int) or not 1 <= udp_parallel <= 4:
             raise ValueError("udp_parallel phải trong khoảng 1–4")
         self.peer_id = peer_id
@@ -66,6 +71,12 @@ class TransferEngine:
         self.max_workers = max_workers
         self.my_ip = my_ip          # IP LAN của máy — báo cho Tracker để peer khác kết nối đúng chỗ
         self.info_hash = piece_manager.metainfo["info_hash"]
+        # Danh sách tracker theo thứ tự ưu tiên và trạng thái sống/chết của từng cái.
+        # Mặc định chỉ có tracker_host:tracker_port như trước.
+        self.tracker_pool = TrackerPool(list(trackers) if trackers else [(tracker_host, tracker_port)])
+        # Danh sách peer học được qua PEX; dùng chung với PeerNode nếu có (xem _adopt_node_pex).
+        self.pex = pex or PexManager(peer_id)
+        self._pex_shared = pex is not None
 
         # Thông tin NAT từ STUN (None = chưa chạy STUN hoặc STUN thất bại)
         self.nat_info: Optional[NATInfo] = nat_info
@@ -113,9 +124,18 @@ class TransferEngine:
         # Lần cuối liên lạc Tracker thành công (None = chưa từng / đang lỗi).
         self.tracker_ok: Optional[bool] = None
 
+    def _adopt_node_pex(self, peer_node) -> None:
+        """Dùng chung danh sách PEX với PeerNode để PeerNode trả lời PEX bằng những gì engine biết."""
+        if peer_node is not None and not self._pex_shared and hasattr(peer_node, "pex_for"):
+            shared = peer_node.pex_for(self.info_hash)
+            shared.add_from_tracker(self.pex.known_peers())
+            self.pex = shared
+            self._pex_shared = True
+
     def start_download(self, peer_node=None) -> bool:
         """Bắt đầu quá trình tải tập tin song song."""
         self.peer_node = peer_node
+        self._adopt_node_pex(peer_node)
         self._load_progress() # Dùng load_progress tránh việc verify lại toàn bộ hash -> Lâu lắc
         verified_before = sum(self.piece_manager._get_piece_bounds(i)[1]
                               for i in range(self.piece_manager.num_pieces)
@@ -172,20 +192,34 @@ class TransferEngine:
         """Đăng ký file và duy trì heartbeat, kể cả khi đang seeding."""
         if peer_node is not None:
             self.peer_node = peer_node
+            self._adopt_node_pex(peer_node)
         if self.is_running:
             return
         if self._announce_stop.is_set():
             return
-        self._announce_to_tracker(event="started", raise_on_error=True)
+        try:
+            self._announce_to_tracker(event="started", raise_on_error=True)
+            alive = [format_tracker(t) for t in self.tracker_pool.trackers
+                     if self.tracker_pool.is_alive(t)]
+            print(f"[TransferEngine {self.peer_id}] Đã đăng ký với tracker {', '.join(alive)}")
+        except ConnectionError as exc:
+            # Mọi tracker đều lỗi. Đang tải dở mà còn biết peer qua PEX thì vẫn chạy tiếp,
+            # và tiếp tục thử ANNOUNCE định kỳ; không biết ai thì báo lỗi như trước.
+            if (self.blocked_by_tracker or self.piece_manager.is_complete()
+                    or not self.pex.known_peers()):
+                raise
+            print(f"[TransferEngine {self.peer_id}] Không tracker nào trả lời ({exc}); "
+                  f"tải tiếp bằng {len(self.pex.known_peers())} peer đã biết qua PEX")
         self.is_running = True
-        print(f"[TransferEngine {self.peer_id}] Đã đăng ký với tracker {self.tracker_host}:{self.tracker_port}")
         self._announce_thread = threading.Thread(
             target=self._periodic_announce, daemon=True
         )
         self._announce_thread.start()
 
-    def _tracker_request(self, message: Dict, response_type: MessageType) -> Dict:
-        with connect_tracker(self.tracker_host, self.tracker_port, timeout=5.0) as sock:
+    def _tracker_request(self, message: Dict, response_type: MessageType,
+                         tracker: Optional[Tracker] = None) -> Dict:
+        host, port = tracker or (self.tracker_host, self.tracker_port)
+        with connect_tracker(host, port, timeout=5.0) as sock:
             if not send_msg(sock, message):
                 raise ConnectionError("Không gửi được yêu cầu")
             response = recv_msg(sock)
@@ -193,8 +227,28 @@ class TransferEngine:
             raise ConnectionError(f"Phản hồi tracker không hợp lệ: {response!r}")
         return response
 
+    def _announce_one(self, tracker: Tracker, msg: Dict, want_peers: bool) -> List[Dict]:
+        """ANNOUNCE (và GET_PEERS nếu cần) tới một tracker; ném lỗi nếu tracker không nhận."""
+        resp = self._tracker_request(msg, MessageType.ANNOUNCE_RESPONSE, tracker)
+        status = resp.get("status")
+        if status == "BLOCKED":
+            raise PermissionError("Tracker đã chặn peer này")
+        if status != "OK":
+            raise ConnectionError(f"Tracker từ chối ANNOUNCE: {resp!r}")
+        if not want_peers:
+            return []
+        p_resp = self._tracker_request(create_get_peers_msg(self.info_hash, self.peer_id),
+                                       MessageType.GET_PEERS_RESPONSE, tracker)
+        peers = p_resp.get("peers")
+        return [p for p in peers if isinstance(p, dict)] if isinstance(peers, list) else []
+
     def _announce_to_tracker(self, event: str = "started", raise_on_error: bool = False) -> List[Dict]:
-        """Gửi ANNOUNCE tới Tracker và lấy về danh sách các Peer khả dụng."""
+        """
+        Gửi ANNOUNCE tới mọi tracker (song song) và gộp danh sách peer chúng trả về.
+
+        Chỉ cần một tracker trả lời là lượt ANNOUNCE thành công; peer nào do tracker nào
+        trả về được ghi lại để đục lỗ / relay qua đúng tracker đó.
+        """
         bad_to_report: List[str] = []
         try:
             downloaded_bytes = int((self.piece_manager.progress_percentage() / 100.0) * self.piece_manager.file_size)
@@ -220,40 +274,53 @@ class TransferEngine:
                 bad_peers=bad_to_report,
                 name=self.piece_manager.info.get("name", ""),
             )
-            resp = self._tracker_request(msg, MessageType.ANNOUNCE_RESPONSE)
-            bad_to_report = []
-            self.tracker_ok = True
+            want_peers = not (event == "stopped" or self.piece_manager.is_complete())
+            blocked: List[Tracker] = []
 
-            status = resp.get("status")
-            if status == "BLOCKED":
-                if not self.blocked_by_tracker:
-                    print(f"[TransferEngine {self.peer_id}] Lỗi: Tracker đã chặn peer này.")
-                self.blocked_by_tracker = True
-                raise ConnectionError("Tracker đã chặn peer này")
-            if status != "OK":
-                raise ConnectionError(f"Tracker từ chối ANNOUNCE: {resp!r}")
+            def one(tracker: Tracker) -> List[Dict]:
+                try:
+                    return self._announce_one(tracker, msg, want_peers)
+                except PermissionError:
+                    blocked.append(tracker)
+                    raise
+
+            try:
+                results = self.tracker_pool.request_all(one)
+            except Exception:
+                if blocked and len(blocked) == len(self.tracker_pool.trackers):
+                    if not self.blocked_by_tracker:
+                        print(f"[TransferEngine {self.peer_id}] Lỗi: Tracker đã chặn peer này.")
+                    self.blocked_by_tracker = True
+                    raise ConnectionError("Tracker đã chặn peer này")
+                raise
+            bad_to_report = []
             self.blocked_by_tracker = False
+            self.tracker_ok = True
 
             with self.lock:
                 self._last_tracker_error = None
 
-            if event == "stopped" or self.piece_manager.is_complete():
-                return []
-
-            # Tiếp theo xin danh sách peers
-            get_p_msg = create_get_peers_msg(self.info_hash, self.peer_id)
-            p_resp = self._tracker_request(get_p_msg, MessageType.GET_PEERS_RESPONSE)
-
-            if p_resp and p_resp.get("peers"):
-                return p_resp["peers"]
-            return []
+            merged: Dict[str, Dict] = {}
+            for tracker, peers in results.items():
+                self.tracker_pool.remember_peers(tracker, peers)
+                for peer in peers:
+                    peer_id = peer.get("peer_id")
+                    if isinstance(peer_id, str) and peer_id not in merged:
+                        merged[peer_id] = peer
+            peers = list(merged.values())
+            if peers:
+                self.pex.add_from_tracker(peers)
+            return peers
         except Exception as exc:
             if not self.blocked_by_tracker:
                 self.tracker_ok = False
             if bad_to_report:
                 with self.lock:
                     self.pending_bad_reports.update(bad_to_report)
-            error = f"Tracker {self.tracker_host}:{self.tracker_port}: {exc}"
+            if len(self.tracker_pool.trackers) == 1:
+                error = f"Tracker {self.tracker_host}:{self.tracker_port}: {exc}"
+            else:
+                error = f"Mọi tracker đều lỗi: {exc}"
             if raise_on_error:
                 raise ConnectionError(error) from exc
             with self.lock:
@@ -263,13 +330,91 @@ class TransferEngine:
                 print(f"[TransferEngine {self.peer_id}] Lỗi ANNOUNCE: {error}")
             return []
 
+    def _discover_peers(self, event: str = "started") -> List[Dict]:
+        """
+        Danh sách peer để thử kết nối: những peer tracker vừa trả về, cộng thêm peer
+        học được qua PEX mà tracker không nhắc tới (kể cả khi mọi tracker đều sập).
+        """
+        peers = self._announce_to_tracker(event=event)
+        if self.piece_manager.is_complete():
+            return peers
+        seen = {p.get("peer_id") for p in peers}
+        extras = [p for p in self.pex.known_peers()
+                  if p.get("peer_id") not in seen and p.get("peer_id") != self.peer_id]
+        return peers + extras
+
+    def _pex_round(self, peers: List[Dict], max_exchanges: int = 5) -> None:
+        """
+        Hỏi PEX một số peer kết nối TCP trực tiếp được (mỗi peer tối đa một lần mỗi phút).
+
+        Kết nối mở riêng cho PEX rồi đóng ngay, không chen vào luồng tải mảnh. Peer học
+        qua PEX được xác minh ở bước này: bắt tay thành công mới được chuyển tiếp cho người khác.
+        """
+        # Đang tải qua relay/UDP mà tracker vẫn sống thì TCP trực tiếp gần như chắc chắn
+        # không tới được; bỏ lượt này để không làm chậm nhịp ANNOUNCE.
+        if (self.transport != "tcp" and self.current_path not in (None, "DIRECT_TCP")
+                and self.tracker_ok):
+            return
+        done = 0
+        for peer in peers:
+            if done >= max_exchanges or not self.is_running:
+                return
+            peer_id, ip, port = peer.get("peer_id"), peer.get("ip"), peer.get("port")
+            if (not isinstance(peer_id, str) or peer_id == self.peer_id
+                    or not valid_peer_address(ip, port)
+                    or not self._should_try_direct_tcp(peer)
+                    or not self.pex.due_for_exchange(peer_id)):
+                continue
+            connection = self._create_connection(peer_id, ip, port, timeout=self.PEX_CONNECT_TIMEOUT)
+            if connection is None:
+                continue
+            try:
+                self._exchange_pex(connection)
+                done += 1
+            finally:
+                connection.close()
+
+    def _exchange_pex(self, connection: PeerConnection) -> None:
+        """Hỏi–đáp PEX trên một kết nối đã bắt tay và gộp kết quả vào danh sách."""
+        answer = connection.exchange_pex(
+            self.pex.peers_to_share(exclude=connection.remote_peer_id), self.listen_port)
+        if answer is None:
+            return
+        added = self.pex.add_from_pex(answer)
+        if added:
+            print(f"[TransferEngine {self.peer_id}] PEX: biết thêm {added} peer "
+                  f"từ {connection.remote_peer_id}")
+
+    def _request_punch(self, peer_id: str) -> bool:
+        """Yêu cầu đục lỗ qua tracker đã trả về peer đích (nếu kênh signal hỗ trợ nhiều tracker)."""
+        if hasattr(self.signal_channel, "ensure"):
+            return self.signal_channel.request_punch(
+                peer_id, prefer=self.tracker_pool.trackers_for(peer_id))
+        return self.signal_channel.request_punch(peer_id)
+
+    def _open_relay(self, peer_id: str):
+        """Mở relay tới ``peer_id`` qua lần lượt các tracker đã trả về peer đó."""
+        last_error: Optional[Exception] = None
+        for host, port in self.tracker_pool.trackers_for(peer_id):
+            if not self.is_running:
+                break
+            try:
+                return open_relay(host, port, self.peer_id, peer_id, self.info_hash,
+                                  on_socket=lambda connected: setattr(self, "_auto_sock", connected))
+            except (OSError, ConnectionError) as exc:
+                last_error = exc
+        raise last_error or ConnectionError("Không có tracker nào để mở relay")
+
     def _periodic_announce(self) -> None:
         """Gửi ANNOUNCE cập nhật định kỳ 20 giây một lần."""
         while not self._announce_stop.wait(self.HEARTBEAT_INTERVAL):
             event = "completed" if self.piece_manager.is_complete() else "started"
-            peers = self._announce_to_tracker(event=event)
-            if peers and self.transport == "tcp" and not self.piece_manager.is_complete():
+            peers = self._discover_peers(event=event)
+            if not peers or self.piece_manager.is_complete():
+                continue
+            if self.transport == "tcp":
                 self._update_peer_connections(peers)
+            self._pex_round(peers)
 
     def _update_peer_connections(self, peers_list: List[Dict]) -> None:
         """Lấy bitfield của Peer mới và lưu thông tin kết nối vào bộ nhớ."""
@@ -298,6 +443,9 @@ class TransferEngine:
                 continue
 
             bitfield = list(connection.bitfield or [])
+            # Tận dụng kết nối thăm dò để hỏi PEX (mỗi peer tối đa một lần mỗi phút).
+            if self.pex.due_for_exchange(p_id):
+                self._exchange_pex(connection)
             connection.close()
 
             with self.lock:
@@ -323,7 +471,7 @@ class TransferEngine:
         attempts = {}
         seeder_ids: List[str] = []
         while self.is_running and not self.piece_manager.is_complete() and not seeder_ids:
-            peers = self._announce_to_tracker()
+            peers = self._discover_peers()
             for peer in peers:
                 peer_id = peer.get("peer_id")
                 if not peer_id or peer_id == self.peer_id or peer.get("left") != 0:
@@ -338,7 +486,7 @@ class TransferEngine:
                     attempts[peer_id] = attempts.get(peer_id, 0) + 1
                     print(f"[TransferEngine {self.peer_id}] Kiểm tra ứng viên UDP "
                           f"{peer_id}, lượt {attempts[peer_id]}/3")
-                    self.signal_channel.request_punch(peer_id)
+                    self._request_punch(peer_id)
             if not seeder_ids:
                 if time.monotonic() >= deadline:
                     print(f"[TransferEngine {self.peer_id}] Không tạo được đường UDP trực tiếp "
@@ -640,7 +788,7 @@ class TransferEngine:
                     self._next_punch_attempt[peer_id] = now + self.PUNCH_RETRY_INTERVAL
                     print(f"[TransferEngine {self.peer_id}] Thử DIRECT_UDP tới {peer_id} "
                           f"{attempts[peer_id]}/3")
-                    self.signal_channel.request_punch(peer_id)
+                    self._request_punch(peer_id)
             if not self.signal_channel.is_connected:
                 break
             # Poll 0.25s giúp bắt được endpoint ngay sau khi hole punch vừa xong.
@@ -764,7 +912,7 @@ class TransferEngine:
         """
         self._route_deadline = time.monotonic() + self.DIRECT_PROBE_TIMEOUT
         while self.is_running and not self.piece_manager.is_complete():
-            peers = self._announce_to_tracker()
+            peers = self._discover_peers()
             if peers:
                 break
             time.sleep(2.0)
@@ -807,7 +955,7 @@ class TransferEngine:
         no_progress = 0
         while self.is_running and not self.piece_manager.is_complete() and no_progress < 10:
             before = self.piece_manager.completed_pieces_count()
-            peers = self._announce_to_tracker()
+            peers = self._discover_peers()
             ranked_relay = self._selectors["RELAY"].rank_peers(
                 [(p.get("peer_id"), p) for p in peers if isinstance(p.get("peer_id"), str)],
                 piece_size)
@@ -817,9 +965,7 @@ class TransferEngine:
                     continue
                 try:
                     self._set_path("RELAY")
-                    sock = open_relay(self.tracker_host, self.tracker_port,
-                                      self.peer_id, peer_id, self.info_hash,
-                                      on_socket=lambda connected: setattr(self, "_auto_sock", connected))
+                    sock = self._open_relay(peer_id)
                     if not self.is_running:
                         sock.close()
                         return
@@ -855,7 +1001,7 @@ class TransferEngine:
                 missing = [p for p in self.piece_manager.missing_pieces() if p not in self.in_flight_pieces]
 
             if not peer_bitfields:
-                peers = self._announce_to_tracker()
+                peers = self._discover_peers()
                 if peers:
                     self._update_peer_connections(peers)
                 time.sleep(2.0)
@@ -1088,7 +1234,8 @@ class TransferEngine:
                 if 0 <= piece_index < len(bf):
                     bf[piece_index] = True
 
-    def _create_connection(self, peer_id: str, ip: str, port: int) -> Optional[PeerConnection]:
+    def _create_connection(self, peer_id: str, ip: str, port: int,
+                           timeout: float = 5.0) -> Optional[PeerConnection]:
         """Tạo PeerConnection và thực hiện handshake với Peer từ xa.
 
         recv_msg/send_msg giờ ném exception khi lỗi, nên bọc try để
@@ -1103,10 +1250,12 @@ class TransferEngine:
             on_have=self._on_peer_have,
         )
         try:
-            if connection.connect():
+            if connection.connect(timeout=timeout):
+                self.pex.mark_connected(peer_id)
                 return connection
         except Exception:
             pass
+        self.pex.mark_failed(peer_id)
         try:
             connection.close()
         except Exception:
@@ -1235,6 +1384,8 @@ class TransferEngine:
             "running": self.is_running,
             "blocked": self.blocked_by_tracker,
             "tracker_ok": self.tracker_ok,
+            "trackers": self.tracker_pool.status(),
+            "pex_peers": sum(1 for p in self.pex.known_peers() if p.get("source") == "pex"),
             "path": self.current_path,
             "encrypted": self.path_encrypted,
         }

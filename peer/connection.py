@@ -11,6 +11,7 @@ from protocol.messages import (
     MessageType,
     create_handshake_msg,
     create_interested_msg,
+    create_pex_msg,
     create_request_msg,
     enable_tcp_nodelay,
     recv_msg,
@@ -137,6 +138,35 @@ class PeerConnection:
         if sent:
             self.last_activity = time.monotonic()
         return sent
+
+    def exchange_pex(self, peers: List[Dict[str, Any]], my_port: int,
+                     timeout: float = 3.0) -> Optional[List[Any]]:
+        """
+        Hỏi–đáp PEX trên kết nối này: gửi danh sách peer mình biết, chờ danh sách của bên kia.
+
+        Các thông điệp điều khiển đến xen giữa (UNCHOKE, HAVE...) vẫn được xử lý như thường.
+        Máy chạy bản cũ không hiểu PEX sẽ im lặng; khi đó chờ tối đa ``timeout`` giây.
+
+        Returns:
+            Danh sách ``peers`` bên kia gửi, hoặc ``None`` nếu không nhận được trả lời.
+        """
+        if self.socket is None or not self.send(create_pex_msg(peers, my_port)):
+            return None
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self.socket.settimeout(remaining)
+                message = self.receive()
+                if not message:
+                    return None
+                if message.get("type") == MessageType.PEX.value:
+                    peers_back = message.get("peers")
+                    return peers_back if isinstance(peers_back, list) else None
+        except (OSError, EOFError, ValueError):
+            return None
 
     def send_interested(self) -> bool:
         """Báo cho Peer từ xa biết rằng ta đang cần nhận piece."""

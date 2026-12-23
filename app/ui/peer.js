@@ -73,15 +73,21 @@ function renderHeader(st) {
     return;
   }
   const where = `· ${c.peer_id} · cổng ${c.port}`;
+  // Có tracker dự phòng: hiện "1/2 tracker", di chuột vào xem từng tracker.
+  const ts = c.trackers || [];
+  const label = ts.length > 1
+    ? `${ts.filter(t => t.connected).length}/${ts.length} tracker`
+    : `tracker ${c.tracker}`;
+  text.title = ts.map(t => `${t.tracker}: ${t.connected ? "đang nối" : "mất kết nối"}`).join("\n");
   if (c.tracker_ok === true) {
     dot.className = "dot ok";
-    text.textContent = `Đã kết nối tracker ${c.tracker} ${where}`;
+    text.textContent = `Đã kết nối ${label} ${where}`;
   } else if (c.tracker_ok === false) {
     dot.className = "dot bad";
-    text.textContent = `Không kết nối được tracker ${c.tracker} ${where}`;
+    text.textContent = `Không kết nối được ${label} ${where}`;
   } else {
     dot.className = "dot wait";
-    text.textContent = `Đang kiểm tra tracker ${c.tracker} ${where}`;
+    text.textContent = `Đang kiểm tra ${label} ${where}`;
   }
   $("#total-down").textContent = fmtRate(c.download_rate);
   $("#total-up").textContent = fmtRate(c.upload_rate);
@@ -403,7 +409,8 @@ async function startDownload() {
 /* ── Cài đặt ────────────────────────────────── */
 
 const SETTING_FIELDS = {
-  tracker_host: "s-tracker-host", tracker_port: "s-tracker-port", listen_port: "s-listen-port",
+  tracker_host: "s-tracker-host", tracker_port: "s-tracker-port",
+  backup_trackers: "s-backup-trackers", listen_port: "s-listen-port",
   peer_name: "s-peer-name", download_dir: "s-download-dir", meta_dir: "s-meta-dir",
   max_workers: "s-max-workers", regular_slots: "s-regular-slots",
   optimistic_slots: "s-optimistic-slots", choking_interval: "s-choking-interval",
