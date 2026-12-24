@@ -27,7 +27,9 @@ p2p-file-sharing/
 ├── tracker/                        # Quản lý Swarm và Tracker Server
 │   ├── __init__.py
 │   ├── state.py                    # TrackerState: Quản lý danh sách Peer theo info_hash (Thread-safe)
-│   └── tracker_server.py           # TrackerServer: Server TCP xử lý ANNOUNCE, GET_PEERS, dọn dẹp định kỳ
+│   ├── tracker_server.py           # TrackerServer: Server TCP xử lý ANNOUNCE, GET_PEERS, dọn dẹp định kỳ
+│   ├── stats.py                    # Số liệu băng thông relay, NAT type, tổng hợp theo peer
+│   └── admin.py                    # Cổng quản trị 127.0.0.1 cho tracker_ctl.py
 ├── storage/                        # Xử lý tệp tin và lưu trữ đĩa cứng
 │   ├── __init__.py
 │   ├── metainfo.py                 # Tạo/đọc file .meta.json, băm SHA-256 từng mảnh và info_hash
@@ -38,6 +40,7 @@ p2p-file-sharing/
 │   ├── peer_node.py                # PeerNode: TCP Server phục vụ Upload cho các Peer khác (Seeding)
 │   ├── transfer_engine.py          # TransferEngine: Động cơ tải đa luồng (Multi-workers), Resume download
 │   └── selection.py                # Thuật toán chọn mảnh: Rarest-First & Random
+├── tracker_ctl.py                  # Thống kê và điều khiển tracker qua terminal
 ├── run_app.py                      # App desktop cho Peer (pywebview)
 ├── run_tracker_admin.py            # App quản trị Tracker (pywebview)
 ├── build_exe.ps1                   # Đóng gói 2 app thành P2PShare.exe / P2PTracker.exe
