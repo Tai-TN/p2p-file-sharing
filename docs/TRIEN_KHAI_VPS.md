@@ -59,10 +59,10 @@ python3 run_client.py 6881 VPS_IPV4 --tracker-port 8000 --transport auto
 Trên máy seeder, chọn `1` để chia sẻ file. Chuyển file `.meta.json` sang leecher,
 chạy client cùng lệnh (có thể dùng cổng lắng nghe `6882`), rồi chọn `2` để tải.
 `auto` thử TCP trực tiếp (bỏ qua IP LAN private khi hai peer khác `public_ip`,
-timeout thăm dò 2 giây), thử UDP hole punching tối đa **20 giây** khi STUN hoạt
-động (nếu phát hiện **Symmetric NAT** sẽ nhảy thẳng sang `RELAY`), sau đó tự
-chuyển `RELAY`. `--transport tcp` và `--transport udp` dùng để chỉ thử đường
-trực tiếp. `--advertise-ip` chỉ dùng khi có địa chỉ **TCP** thực sự truy cập
+timeout thăm dò 2 giây); không được thì tải **ngay** qua `RELAY`, đồng thời đục lỗ
+UDP ngầm và chuyển sang `DIRECT_UDP` khi thông (phát hiện **Symmetric NAT** thì ở
+lại `RELAY`). UDP đứt thì relay chạy lại sau khoảng 5 giây và client tự thử nâng
+lại. `--transport tcp` và `--transport udp` dùng để chỉ thử đường trực tiếp. `--advertise-ip` chỉ dùng khi có địa chỉ **TCP** thực sự truy cập
 được; không nhập public IP lấy từ STUN vào tham số này.
 
 Đường TCP trực tiếp và `RELAY` dùng frame `PIECE` nhị phân (`0x01`, tương thích
@@ -83,13 +83,19 @@ Xem log hoặc mục tiến độ để biết `DIRECT_TCP`, `DIRECT_UDP` hay `R
 `sha256sum` trên file nguồn và file nhận để xác nhận nội dung trùng nhau. Khi thử
 Internet, tắt Tailscale trên cả hai máy và dùng hai mạng khác nhau. Để kiểm tra
 fallback, chặn đường peer trực tiếp nhưng vẫn cho hai máy kết nối outbound tới
-VPS: log phải hiện `RELAY` và file nhận có SHA-256 trùng nguồn.
+VPS: log phải hiện `RELAY` và file nhận có SHA-256 trùng nguồn. Để kiểm tra đổi
+mạng, đang tải thì chuyển máy từ Wi-Fi sang 4G: log hiện `Mạng đã đổi` và tải tiếp,
+không cần mở lại app.
 
 ## Giới hạn
 
 - Nếu một peer không kết nối TCP outbound được tới VPS, relay cũng không hoạt động.
 - Bí mật chung và mã phiên giới hạn người dùng relay; chúng không mã hóa nội dung
   file. Chỉ chia sẻ file với các máy tin cậy trong bản này.
-- Đường `auto` hiện chọn từng peer một; khi dùng UDP, nó tải nhiều mảnh từ peer
-  đã chọn. `tcp` giữ worker tải song song cũ.
+- `auto` tải cùng lúc từ tối đa 4 peer (mục "Số luồng tải song song" trong Cài đặt
+  nâng cao). Mỗi peer đi qua relay chiếm một phiên; relay cho tối đa 8 phiên mỗi máy
+  và 32 phiên tổng, hết chỗ thì client chờ rồi thử lại.
+- Đổi mạng được phát hiện trong vòng 15 giây sau khi có mạng mới. Máy **chia sẻ** đổi
+  mạng thì máy tải có thể đứng khoảng 20–30 giây rồi mới tải tiếp, vì tracker chưa
+  biết ngay kết nối cũ đã chết.
 - Kiểm thử localhost xác nhận logic relay, không chứng minh kết nối qua hai NAT thật.

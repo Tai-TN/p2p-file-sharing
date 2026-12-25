@@ -2,10 +2,11 @@
 
 Tài liệu này giải thích chi tiết kiến trúc hệ thống, danh sách tất cả các hàm đã code, tham số đầu vào, kết quả đầu ra, luồng chạy thực tế và logic chi tiết từng dòng code của dự án chia sẻ file ngang hàng (P2P File Sharing).
 
-> Cập nhật: Chế độ mặc định hiện là `auto`: thử TCP trực tiếp (lọc IP private khi
-> khác `public_ip`), UDP hole punching (bỏ qua ngay sang relay khi phát hiện
-> Symmetric NAT, tối đa 20 giây), rồi relay TCP trên tracker. Hướng dẫn chạy trên
-> VPS và giới hạn ở [TRIEN_KHAI_VPS.md](TRIEN_KHAI_VPS.md).
+> Cập nhật: Chế độ mặc định hiện là `auto`: tải ngay qua TCP trực tiếp (lọc IP
+> private khi khác `public_ip`) hoặc relay TCP trên tracker, đồng thời đục lỗ UDP
+> ngầm và chuyển sang UDP khi thông. Tải cùng lúc từ nhiều peer; máy đổi mạng thì
+> tự lấy địa chỉ mới, không phải mở lại app. Hướng dẫn chạy trên VPS và giới hạn ở
+> [TRIEN_KHAI_VPS.md](TRIEN_KHAI_VPS.md).
 > TCP trực tiếp và relay dùng `PeerConnection` với **Binary `PIECE` framing**
 > (`0x01`, tương thích ngược JSON Base64), `TCP_NODELAY`, **pipelining tối đa
 > 4 request** và cơ chế choking. Đường UDP dùng giao thức `P2PF` (chunk 1200 B,
@@ -112,6 +113,9 @@ File: [peer/selection.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-sharing/
   3. Lọc ra danh sách các mảnh có độ hiếm cao nhất trong mạng P2P.
   4. Trả về mảnh hiếm nhất để luồng worker ưu tiên tải trước.
 
+#### 🔹 `rank_pieces(missing_pieces, peer_bitfields, strategy="rarest_first") -> List[int]`
+- Xếp **toàn bộ** mảnh còn thiếu theo cùng tiêu chí với `choose_next_piece()`, mảnh cùng độ hiếm được xáo trộn. Chế độ `auto` xếp lại mỗi giây rồi lấy dần, nên file hàng nghìn mảnh không phải đếm lại độ hiếm cho từng mảnh.
+
 ---
 
 ### 4.2. Class `PeerNode` (`peer/peer_node.py`)
@@ -159,7 +163,7 @@ File: [peer/transfer_engine.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-sh
 - **Logic điều khiển**:
   1. Gửi `ANNOUNCE(event="started")` lên Tracker.
   2. Bắt đầu luồng gửi heartbeat định kỳ `_periodic_announce()`.
-  3. Tạo nhóm **Worker Pool** gồm `max_workers` (4 luồng) chạy song song `_worker_loop()`.
+  3. Chế độ `auto` (mặc định): chạy `_auto_worker_loop()`, tải từ tối đa `max_workers` peer cùng lúc. Chế độ `tcp`: tạo nhóm **Worker Pool** gồm `max_workers` (4 luồng) chạy song song `_worker_loop()`.
   4. Vòng lặp chính ngủ `0.5s` và gọi `_save_progress()`.
   5. Khi `piece_manager.is_complete() == True`: Gửi `ANNOUNCE(event="completed")` báo Tracker đã thành Seeder, xóa file tiến độ và trả về `True`.
 
@@ -189,15 +193,20 @@ File: [peer/transfer_engine.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-sh
 
 #### 🔹 Tìm đường `auto` & Khởi động nhanh (`peer/client.py`, `peer/transfer_engine.py`)
 - **`_should_try_direct_tcp(peer)`**: Bỏ qua dải private LAN / link-local (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`) khi cả hai peer đều có `public_ip` khác nhau; vẫn thử cùng LAN, loopback và IP public/VPN (`--advertise-ip`). **`DIRECT_TCP_PROBE_TIMEOUT = 2.0s`**.
-- **Phát hiện Symmetric NAT**: `P2PClient.start()` đặt `NATType.SYMMETRIC` khi quan sát `> 1` mapping `srflx` khác nhau từ STUN; `_find_udp_peer()` chuyển thẳng sang `RELAY` mà không chờ hết timeout đục lỗ. Trong `nat/stun_client.py`, `_stun_request()` kiểm tra địa chỉ nguồn `resp_addr` khi bật `CHANGE_REQUEST` (tránh server RFC 5389 bỏ qua cờ này làm nhận diện nhầm `Full Cone NAT`), Test 3 và `gather_candidates()` lọc trùng theo địa chỉ IPv4 đã phân giải (tránh hỏi lặp server cùng IP như `stun.l.google.com` và `stun1.l.google.com`) rồi so sánh cả `public_ip` lẫn `public_port`, đồng thời tự động chuyển sang STUN server dự phòng hỗ trợ RFC 3489 (`stun.voipbuster.com:3478`) cho Test 2/Test 4 hoặc trả `NATType.UNKNOWN` nếu không có server nào hỗ trợ `CHANGE_REQUEST`.
-- **Chu kỳ đục lỗ**: `PUNCH_RETRY_INTERVAL = 6.0s`, `DIRECT_PROBE_TIMEOUT = 20.0s`, poll `0.25s`.
+- **Tải từ nhiều peer (`_auto_worker_loop()`)**: hỏi tracker mỗi `20s`, mở cho mỗi peer một luồng `_auto_peer_loop()`, seeder trước, tối đa `max_workers` peer. Luồng này nối TCP thẳng nếu được, không thì đi `RELAY` ngay, không chờ đục lỗ. Còn seeder thì không mở relay tới máy đang tải dở (relay giới hạn 8 phiên mỗi peer). Seeder rớt giữa lượt thì thử lại sau khoảng `2s`.
+- **Chia mảnh (`_claim_piece()`)**: mỗi phiên nhận một mảnh hiếm nhất chưa ai nhận (Rarest-First) trong `in_flight_pieces`, nên các peer không tải trùng nhau và máy nhanh tự nhận nhiều hơn. Khi chỉ còn các mảnh đang tải dở, phiên rảnh tải trùng một mảnh để máy chậm không kéo dài đoạn cuối.
+- **Nâng ngầm lên UDP (`_find_udp_peer()`)**: trong lúc relay đang tải, nhờ tracker cho hai bên đục lỗ, mỗi lúc một seeder: 3 lần đầu cách nhau `PUNCH_RETRY_INTERVAL = 6.0s`, sau đó mỗi `PUNCH_SLOW_INTERVAL = 60s`. Thông thì mở phiên UDP; relay chỉ thôi xin mảnh khi mảnh UDP đầu tiên đã về và qua SHA-256.
+- **UDP đứt thì về relay**: UDP im lặng `UDP_SILENCE_LIMIT = 5.0s` thì relay chạy lại, UDP có gói trở lại thì relay nhường. Phiên UDP hỏng hẳn (một mảnh lỗi 3 lần) thì bỏ địa chỉ cũ và đục lỗ lại ngay. Đường im quá `KEEPALIVE_INTERVAL = 15s` (như khi tạm dừng lâu) cũng được đục lại trước khi dùng, vì NAT có thể đã đóng lỗ.
+- **Chờ thay vì báo lỗi**: mất mạng hoặc relay hết chỗ (`RelayFullError`) thì chờ rồi thử lại. Chỉ dừng với "Không tải được qua RELAY sau 10 lượt" khi tracker vẫn trả lời mà 10 lượt liền không peer nào đưa được mảnh.
+- **Đổi mạng giữa chừng (`P2PClient._on_stun_reply()`)**: cứ `15s` hỏi lại STUN trên chính socket UDP đang dùng. IP công khai, cổng hoặc IP LAN khác trước thì cập nhật `nat_info` cho mọi file, bỏ các lỗ NAT cũ, đăng ký lại kênh signaling với địa chỉ mới (`TrackerSignalChannel.update_endpoint()`) và đục lỗ lại. App mở lúc chưa có mạng cũng tự có UDP khi mạng về.
+- **Phát hiện Symmetric NAT**: `P2PClient.start()` đặt `NATType.SYMMETRIC` khi quan sát `> 1` mapping `srflx` khác nhau từ STUN; khi đó `_find_udp_peer()` không đục lỗ, chỉ dùng TCP trực tiếp và `RELAY`. Đổi sang mạng khác thì loại NAT về `UNKNOWN` và lại thử đục lỗ. Trong `nat/stun_client.py`, `_stun_request()` kiểm tra địa chỉ nguồn `resp_addr` khi bật `CHANGE_REQUEST` (tránh server RFC 5389 bỏ qua cờ này làm nhận diện nhầm `Full Cone NAT`), Test 3 và `gather_candidates()` lọc trùng theo địa chỉ IPv4 đã phân giải (tránh hỏi lặp server cùng IP như `stun.l.google.com` và `stun1.l.google.com`) rồi so sánh cả `public_ip` lẫn `public_port`, đồng thời tự động chuyển sang STUN server dự phòng hỗ trợ RFC 3489 (`stun.voipbuster.com:3478`) cho Test 2/Test 4 hoặc trả `NATType.UNKNOWN` nếu không có server nào hỗ trợ `CHANGE_REQUEST`.
 - **Khôi phục tiến độ (`_load_progress()`)**: Bỏ qua bước băm SHA-256 trên file mới 0 byte khi không có `.progress.json` và file chưa tồn tại từ trước; khi resume luôn xác minh lại SHA-256 trên đĩa.
 
 #### 🔹 `_save_progress()` & `_remove_progress_file()`
 - Ghi đĩa file `.progress.json` chứa `info_hash`, `num_pieces` và `bitfield_hex` (1 bit/mảnh, viết dạng hex) để giao diện hiện phần trăm đã tải. `preview_meta()` vẫn đọc được danh sách `bitfield` của bản cũ.
 
 #### 🔹 `stop()`
-- Dừng `is_running = False` và đóng toàn bộ các kết nối socket trong `connected_peers`.
+- Dừng `is_running = False` và đóng mọi kết nối đang mở, kể cả relay (`_close_auto_sockets()`), để các luồng tải thoát ngay.
 
 ---
 
@@ -221,8 +230,8 @@ sequenceDiagram
     Engine->>PeerA: TCP Connect & HANDSHAKE (info_hash)
     PeerA-->>Engine: HANDSHAKE_RESPONSE & BITFIELD ([True, True, True])
     
-    loop Pipeline TCP/Relay (tối đa 4 request)
-        Engine->>Engine: Lấy mảnh còn thiếu theo thứ tự FIFO từ missing_pieces() (Rarest-First dùng ở --transport tcp)
+    loop Pipeline TCP/Relay (tối đa 4 request, mỗi peer một luồng)
+        Engine->>Engine: Nhận mảnh hiếm nhất chưa ai tải (_claim_piece, Rarest-First)
         Engine->>PeerA: REQUEST (piece_index=0..3)
         PeerA->>Engine: Binary PIECE [0x01][piece_index][raw bytes]
         Engine->>Disk: write_piece(0, data) -> Verify SHA-256
@@ -252,4 +261,5 @@ sequenceDiagram
   - **Nhớ theo peer (`_path_state`)**: gửi trọn một mảnh thì lưu `cwnd`, `ssthresh`, `srtt`, `rttvar`, `rto` theo địa chỉ UDP của peer để mảnh sau dùng tiếp, không dò lại từ 16. Mảnh hỏng thì xóa. Giữ tối đa 128 peer, chỉ trong RAM.
   - **Pacing**: chùm tối đa 4 gói rồi nghỉ `srtt / cwnd × số gói` (`0,5–5 ms`). Hệ điều hành đánh thức muộn bao nhiêu thì trừ vào các lần nghỉ sau bấy nhiêu (tối đa `30 ms`), nên timer 15,6 ms của Windows đời cũ không làm chậm việc gửi.
   - Log `[UDP upload]` của seeder in `cửa_sổ` là `cwnd` lúc gửi xong mảnh.
+- **Theo dõi đường UDP (`HolePunchManager`)**: `last_heard(peer_id)` cho biết lần cuối có gói từ peer; `forget_endpoint()` / `forget_all_endpoints()` bỏ đường đã chết; `on_stun_reply(ip, port)` báo địa chỉ công khai hiện tại sau mỗi keepalive (chỉ nhận gói trả lời đúng mã giao dịch vừa gửi). `_receive_loop` không thoát khi Windows báo `ConnectionResetError` do gửi tới cổng đã đóng.
 - **Quản lý hole punching (`HolePunchManager`)**: Cache kết quả phân giải DNS STUN trong `_keepalive_loop` và tách riêng `_punch_lock` để không giữ `_socket_lock` suốt 5 giây chạy `punch()`.

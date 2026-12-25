@@ -4,7 +4,11 @@ import socket
 from typing import Callable, Optional
 
 from protocol.auth import connect_tracker
-from protocol.messages import MessageType, enable_tcp_nodelay, recv_msg, send_msg
+from protocol.messages import RELAY_FULL_REASON, MessageType, enable_tcp_nodelay, recv_msg, send_msg
+
+
+class RelayFullError(ConnectionError):
+    """Relay đang hết chỗ: chờ rồi thử lại được, không phải đường truyền hỏng."""
 
 
 def _connect(host: str, port: int, message: dict, timeout: float,
@@ -23,6 +27,7 @@ def _connect(host: str, port: int, message: dict, timeout: float,
         Socket đã ghép relay sẵn sàng truyền dữ liệu peer.
 
     Raises:
+        RelayFullError: Nếu relay đã đủ số phiên.
         ConnectionError: Nếu không gửi được yêu cầu hoặc relay không sẵn sàng.
     """
     sock = connect_tracker(host, port, timeout=timeout)
@@ -36,7 +41,8 @@ def _connect(host: str, port: int, message: dict, timeout: float,
         response = recv_msg(sock)
         if not isinstance(response, dict) or response.get("type") != MessageType.RELAY_READY.value:
             reason = response.get("reason", "không có phản hồi") if isinstance(response, dict) else "không có phản hồi"
-            raise ConnectionError(f"Relay không sẵn sàng: {reason}")
+            error = RelayFullError if reason == RELAY_FULL_REASON else ConnectionError
+            raise error(f"Relay không sẵn sàng: {reason}")
         sock.settimeout(180.0)
         return sock
     except Exception:

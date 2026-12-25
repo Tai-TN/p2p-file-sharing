@@ -249,6 +249,46 @@ class TestTrackerSignalChannel(unittest.TestCase):
             ch.stop()
 
 
+    def _wait_registered(self, peer_id, udp_port):
+        """Chờ tối đa 2 giây, ngắn hơn hẳn _RECONNECT_DELAY nên chỉ đăng ký lại ngay mới kịp."""
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            info = self.tracker.state.get_signal_info(peer_id)
+            if info and info["udp_port"] == udp_port:
+                return info
+            time.sleep(0.02)
+        self.fail(f"Tracker chưa có địa chỉ mới: {info}")
+
+    def test_new_endpoint_is_registered_at_once(self):
+        ch = self._make_channel("peer_move", udp_port=1111)
+        try:
+            self.assertTrue(ch.start())
+            candidates = [{"ip": "198.51.100.7", "port": 2222, "type": "srflx"}]
+            ch.update_endpoint("198.51.100.7", 2222, candidates)
+            info = self._wait_registered("peer_move", 2222)
+            self.assertEqual((info["ip"], info["candidates"]), ("198.51.100.7", candidates))
+            self.assertTrue(ch.request_punch("peer_move"))  # kênh mới dùng được ngay
+        finally:
+            ch.stop()
+
+    def test_endpoint_changed_again_while_registering(self):
+        ch = self._make_channel("peer_move", udp_port=1111)
+        real_register = ch._connect_and_register
+
+        def change_after_registering():
+            sock = real_register()
+            if ch.udp_port == 2222:
+                ch.update_endpoint("127.0.0.1", 3333, [])
+            return sock
+        try:
+            self.assertTrue(ch.start())
+            ch._connect_and_register = change_after_registering
+            ch.update_endpoint("127.0.0.1", 2222, [])
+            self._wait_registered("peer_move", 3333)
+        finally:
+            ch.stop()
+
+
 class TestTrackerStateSignalChannel(unittest.TestCase):
     """Unit test cho TrackerState signal channel management (không cần mạng)."""
 

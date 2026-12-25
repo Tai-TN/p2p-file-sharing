@@ -49,6 +49,7 @@ class TrackerSignalChannel:
     Vòng đời:
       start()  → kết nối + đăng ký + khởi chạy listener thread
       request_punch(target)  → gửi PUNCH_REQUEST, nhận PUNCH_SIGNAL qua callback
+      update_endpoint(...)  → máy đổi mạng: đăng ký lại ngay với địa chỉ mới
       stop()   → đóng kết nối + dừng listener thread
     """
 
@@ -83,6 +84,7 @@ class TrackerSignalChannel:
         self._sock_lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._retry_now = threading.Event()  # Cắt ngang khoảng nghỉ trước khi kết nối lại
         self._is_running = False
         self._listener_thread: Optional[threading.Thread] = None
         self._keepalive_thread: Optional[threading.Thread] = None
@@ -136,11 +138,22 @@ class TrackerSignalChannel:
         """Đóng kênh signaling và dừng các thread ngầm."""
         self._is_running = False
         self._stop_event.set()
+        self._retry_now.set()
         self._close_socket()
         for thread in (self._listener_thread, self._keepalive_thread):
             if thread and thread is not threading.current_thread():
                 thread.join(timeout=self.connect_timeout + 1.0)
         logger.info(f"[SignalChannel {self.peer_id}] Đã dừng.")
+
+    def update_endpoint(self, ip: str, udp_port: int, candidates: list) -> None:
+        """
+        Đổi địa chỉ công bố rồi bỏ kết nối cũ để listener thread đăng ký lại ngay.
+
+        Kết nối cũ gắn với địa chỉ của mạng cũ, có thể treo nhiều phút mới báo lỗi. Không chờ mạng.
+        """
+        self.ip, self.udp_port, self.candidates = ip, udp_port, candidates
+        self._retry_now.set()
+        self._close_socket()
 
     def request_punch(self, target_peer_id: str) -> bool:
         """
@@ -222,8 +235,10 @@ class TrackerSignalChannel:
             with self._sock_lock:
                 sock = self._sock
             if not sock:
-                if self._stop_event.wait(_RECONNECT_DELAY):
+                self._retry_now.wait(_RECONNECT_DELAY)
+                if self._stop_event.is_set():
                     break
+                self._retry_now.clear()
                 new_sock = self._connect_and_register()
                 if new_sock:
                     if self._stop_event.is_set():
@@ -231,6 +246,9 @@ class TrackerSignalChannel:
                         break
                     with self._sock_lock:
                         self._sock = new_sock
+                    if self._retry_now.is_set():  # Địa chỉ lại đổi trong lúc đang đăng ký
+                        self._close_socket(new_sock)
+                        continue
                     logger.warning(f"[SignalChannel {self.peer_id}] Đã kết nối lại Tracker")
                 continue
 

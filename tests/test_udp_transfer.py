@@ -565,11 +565,10 @@ class TestUDPTransfer(unittest.TestCase):
             engine = TransferEngine("leecher", "127.0.0.1", 8000, 6882,
                                     PieceManager(os.path.join(folder, "failed.bin"), meta),
                                     transport="auto", udp_transfer=failed,
-                                    udp_parallel=4)
+                                    udp_parallel=4, strategy="sequential")  # mảnh 0 phải nằm trong 4 mảnh đầu
             engine.is_running = True
             engine.peer_node = None
             self.assertFalse(engine._download_udp_session("seeder"))
-            self.assertTrue(engine._udp_session_cancel.is_set())
             self.assertEqual(failed.calls.count(0), 3)
             self.assertEqual(failed.active, 0)
 

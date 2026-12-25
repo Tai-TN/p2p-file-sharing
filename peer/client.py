@@ -87,7 +87,7 @@ class P2PClient:
             optimistic_slots: Số slot unchoke lạc quan.
             choking_interval: Chu kỳ cập nhật unchoke (giây).
             measurement_window: Cửa sổ đo tốc độ peer (giây).
-            max_workers: Số luồng tải song song tối đa ở chế độ TCP.
+            max_workers: Số peer tải cùng lúc cho mỗi file (chế độ tcp: số luồng tải).
 
         Returns:
             None.
@@ -108,9 +108,10 @@ class P2PClient:
         self.optimistic_slots = optimistic_slots
         self.choking_interval = choking_interval
         self.measurement_window = measurement_window
-        self.max_workers = max_workers  # Số luồng tải song song cho mỗi file (chế độ tcp).
+        self.max_workers = max_workers  # Số peer (auto) hoặc số luồng (tcp) tải song song cho mỗi file.
 
         # Địa chỉ LAN mà peer khác dùng để kết nối tới máy này (fallback khi STUN thất bại).
+        self._advertised = advertise_ip is not None
         self.my_ip = advertise_ip if advertise_ip is not None else get_local_ip()
 
         # PeerNode bind 0.0.0.0 → chấp nhận kết nối từ mọi interface
@@ -128,6 +129,7 @@ class P2PClient:
 
         # Trình quản lý đục lỗ NAT
         self._hole_punch_mgr = HolePunchManager(my_peer_id=self.peer_id, local_port=listen_port)
+        self._hole_punch_mgr.on_stun_reply = self._on_stun_reply
         self._udp_transfer = (UDPTransfer(self._hole_punch_mgr,
                                           self.node.get_piece_manager, window=udp_window)
                               if transport in ("auto", "udp") else None)
@@ -189,7 +191,9 @@ class P2PClient:
                         self.nat_info.nat_type = NATType.SYMMETRIC
                         print(f"[P2PClient {self.peer_id}] Cảnh báo: NAT ánh xạ UDP "
                               "khác nhau theo máy STUN; đường trực tiếp có thể thất bại")
-                self._hole_punch_mgr.set_socket(udp_sock, stun.last_server)
+            if self.nat_info or self.transport == "auto":
+                # Mở app lúc chưa có mạng thì vẫn hỏi lại STUN định kỳ, có mạng là dùng được UDP.
+                self._hole_punch_mgr.set_socket(udp_sock, stun.last_server or stun.stun_servers[0])
                 udp_sock = None  # manager sở hữu socket đến khi client dừng
         except Exception as e:
             print(f"[P2PClient {self.peer_id}] STUN thất bại ({e}) — tiếp tục với IP LAN")
@@ -286,6 +290,41 @@ class P2PClient:
         print("[P2PClient] Đã dừng hoàn toàn.")
 
     # ── NAT traversal callbacks ───────────────────────────────────────────── #
+
+    def _on_stun_reply(self, ip: str, port: int) -> None:
+        """
+        So địa chỉ STUN vừa trả về với địa chỉ đang công bố; khác tức là máy đã đổi mạng.
+
+        Khi đó báo địa chỉ mới cho tracker và mọi file đang chạy. Được gọi từ luồng nhận UDP mỗi
+        ``HolePunchManager.KEEPALIVE_INTERVAL`` giây nên không được chờ mạng.
+
+        Args:
+            ip: IP công khai hiện tại.
+            port: Cổng UDP công khai hiện tại.
+
+        Returns:
+            None.
+        """
+        channel, old, local_ip = self._signal_channel, self.nat_info, get_local_ip()
+        if channel is None or not 1 <= port <= 65535:
+            return
+        if old and (ip, port, local_ip) == (old.public_ip, old.public_port, old.local_ip):
+            return
+        # Kết luận về loại NAT chỉ đúng với mạng đã đo.
+        nat_type = old.nat_type if old and (ip, local_ip) == (old.public_ip, old.local_ip) else NATType.UNKNOWN
+        nat_info = NATInfo(ip, port, local_ip, self.listen_port, nat_type)
+        with self._lock:
+            self.nat_info = nat_info
+            if not self._advertised:
+                self.my_ip = local_ip
+            engines = [task["engine"] for task in self._tasks.values() if task.get("engine") is not None]
+        self._hole_punch_mgr.forget_all_endpoints()
+        for engine in engines:
+            engine.nat_info, engine.my_ip = nat_info, self.my_ip
+        self.udp_candidates = [{"ip": local_ip, "port": self.listen_port, "type": "host"},
+                               {"ip": ip, "port": port, "type": "srflx"}]
+        channel.update_endpoint(ip, port, self.udp_candidates)
+        print(f"[P2PClient {self.peer_id}] Mạng đã đổi: địa chỉ mới {ip}:{port}, IP LAN {local_ip}")
 
     def _on_punch_signal(self, msg: dict) -> None:
         """

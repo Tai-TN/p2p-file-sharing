@@ -21,7 +21,7 @@ import queue
 import ipaddress
 from typing import Optional, Tuple, Dict, Any
 
-from nat.stun_client import _build_binding_request, _build_transaction_id
+from nat.stun_client import _build_binding_request, _build_transaction_id, _parse_stun_response
 
 logger = logging.getLogger(__name__)
 
@@ -186,7 +186,9 @@ class HolePunchManager:
     Quản lý điều phối Hole Punching cấp cao:
     - Tiếp nhận sự kiện PUNCH_SIGNAL từ Tracker.
     - Kích hoạt đục lỗ UDP và thử kết nối TCP hai chiều đồng thời (Simultaneous / Reverse connect).
+    - Hỏi lại STUN định kỳ để giữ ánh xạ NAT và phát hiện máy vừa đổi mạng.
     """
+    KEEPALIVE_INTERVAL = 15.0
 
     def __init__(self, my_peer_id: str, local_port: int):
         self.my_peer_id = my_peer_id
@@ -202,7 +204,10 @@ class HolePunchManager:
         self._inboxes_lock = threading.Lock()
         self._logged_probes: set[str] = set()
         self._connected_endpoints: Dict[str, Tuple[str, int]] = {}
+        self._last_heard: Dict[Tuple[str, int], float] = {}  # endpoint đã thông -> lần cuối có gói tới
+        self._stun_transaction = b""
         self.on_data_packet = None
+        self.on_stun_reply = None  # Nhận (ip, port) công khai sau mỗi lần STUN trả lời
 
     def set_socket(self, sock: socket.socket,
                    stun_server: Optional[Tuple[str, int]] = None) -> None:
@@ -236,22 +241,34 @@ class HolePunchManager:
             except socket.timeout:
                 continue
             except OSError:
-                if not self._keepalive_stop.is_set():
+                if self._keepalive_stop.is_set():
+                    return
+                if sock.fileno() == -1:
                     logger.warning(f"[HolePunchManager {self.my_peer_id}] Socket UDP đã đóng")
-                return
+                    return
+                # Windows báo ICMP port unreachable của gói đã gửi ngay tại đây; socket vẫn dùng được.
+                time.sleep(0.05)
+                continue
 
+            with self._inboxes_lock:
+                if addr in self._last_heard:
+                    self._last_heard[addr] = time.monotonic()
             is_probe = data.startswith(PROBE_PREFIX)
             if is_probe:
                 peer_bytes = data[len(PROBE_PREFIX):]
             elif data.startswith(ACK_PREFIX):
                 peer_bytes = data[len(ACK_PREFIX):]
             else:
-                if self.on_data_packet is not None:
-                    try:
+                try:
+                    if data[:2] == b"\x01\x01":  # STUN Binding Response
+                        mapped = _parse_stun_response(data, self._stun_transaction)
+                        if mapped and self.on_stun_reply is not None:
+                            self.on_stun_reply(*mapped)
+                    elif self.on_data_packet is not None:
                         self.on_data_packet(data, addr)
-                    except Exception as e:
-                        logger.warning(f"[HolePunchManager] Gói dữ liệu UDP lỗi: {e}")
-                continue  # phản hồi STUN hoặc gói dữ liệu
+                except Exception as e:
+                    logger.warning(f"[HolePunchManager] Gói dữ liệu UDP lỗi: {e}")
+                continue
             if not (1 <= len(peer_bytes) <= 64 and all(
                 48 <= b <= 57 or 65 <= b <= 90 or 97 <= b <= 122 or b in (45, 95)
                 for b in peer_bytes
@@ -282,7 +299,7 @@ class HolePunchManager:
                             pass
 
     def _keepalive_loop(self, stun_server: Tuple[str, int]) -> None:
-        """Gửi gói STUN keepalive định kỳ để giữ ánh xạ UDP trên NAT.
+        """Gửi gói STUN keepalive định kỳ để giữ ánh xạ UDP trên NAT và biết địa chỉ công khai hiện tại.
 
         Chỉ phân giải tên miền STUN một lần; chỉ thử phân giải lại nếu lần trước lỗi.
 
@@ -293,11 +310,12 @@ class HolePunchManager:
             None.
         """
         server_addr: Optional[Tuple[str, int]] = None
-        while not self._keepalive_stop.wait(15.0):
+        while not self._keepalive_stop.wait(self.KEEPALIVE_INTERVAL):
             try:
                 if server_addr is None:
                     server_addr = (socket.gethostbyname(stun_server[0]), stun_server[1])
-                request = _build_binding_request(_build_transaction_id())
+                self._stun_transaction = _build_transaction_id()
+                request = _build_binding_request(self._stun_transaction)
                 with self._socket_lock:
                     if self._shared_socket is None:
                         return
@@ -320,6 +338,22 @@ class HolePunchManager:
     def get_endpoint(self, peer_id: str) -> Optional[Tuple[str, int]]:
         with self._inboxes_lock:
             return self._connected_endpoints.get(peer_id)
+
+    def last_heard(self, peer_id: str) -> float:
+        """Lần cuối (``time.monotonic``) có gói UDP từ peer đã đục lỗ; ``-inf`` nếu chưa có đường."""
+        with self._inboxes_lock:
+            return self._last_heard.get(self._connected_endpoints.get(peer_id), float("-inf"))
+
+    def forget_endpoint(self, peer_id: str) -> None:
+        """Bỏ đường UDP đã chết tới một peer để lần đục lỗ sau tìm lại từ đầu."""
+        with self._inboxes_lock:
+            self._last_heard.pop(self._connected_endpoints.pop(peer_id, None), None)
+
+    def forget_all_endpoints(self) -> None:
+        """Máy này vừa đổi địa chỉ nên mọi lỗ NAT đã đục đều không còn dùng được."""
+        with self._inboxes_lock:
+            self._connected_endpoints.clear()
+            self._last_heard.clear()
 
     def get_peer_id(self, addr: Tuple[str, int]) -> Optional[str]:
         """Tìm peer_id theo địa chỉ UDP đã đục lỗ thành công."""
@@ -382,6 +416,7 @@ class HolePunchManager:
             if last_target:
                 with self._inboxes_lock:
                     self._connected_endpoints[remote_peer_id] = last_target
+                    self._last_heard[last_target] = time.monotonic()
             if udp_sock is not None:
                 with self._socket_lock:
                     is_shared = udp_sock is self._shared_socket

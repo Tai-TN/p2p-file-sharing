@@ -42,3 +42,26 @@ def choose_next_piece(missing_pieces: List[int], peer_bitfields: Dict[str, List[
     
     # Nếu có nhiều piece cùng độ hiếm thấp nhất, chọn ngẫu nhiên 1 trong số đó
     return random.choice(rarest_pieces)
+
+
+def rank_pieces(missing_pieces: List[int], peer_bitfields: List[List[bool]], strategy: str = "rarest_first") -> List[int]:
+    """
+    Xếp các piece còn thiếu theo thứ tự nên tải, cùng tiêu chí với ``choose_next_piece``.
+
+    Dành cho file có nhiều piece: xếp một lần rồi lấy dần, không phải đếm lại độ hiếm cho mỗi piece.
+
+    Args:
+        missing_pieces: Danh sách các chỉ số piece mà local peer còn thiếu.
+        peer_bitfields: Bitfield của các peer đang kết nối, dài bằng nhau.
+        strategy: "rarest_first", "random" hoặc "sequential".
+
+    Returns:
+        Danh sách mới, piece nên tải trước đứng đầu; các piece cùng độ hiếm được xáo trộn.
+    """
+    if strategy == "sequential":
+        return sorted(missing_pieces)
+    order = random.sample(missing_pieces, len(missing_pieces))
+    if strategy == "rarest_first" and peer_bitfields:
+        counts = [sum(column) for column in zip(*peer_bitfields)]
+        order.sort(key=counts.__getitem__)
+    return order

@@ -62,7 +62,8 @@ def parse_args(argv=None):
         help="IPv4 TCP có thể truy cập trực tiếp; mặc định dùng IP LAN",
     )
     parser.add_argument("--transport", choices=("auto", "tcp", "udp"), default="auto",
-                        help="auto: TCP/UDP trực tiếp rồi relay; tcp/udp: chỉ thử đường trực tiếp")
+                        help="auto: tải ngay qua TCP trực tiếp hoặc relay, tự nâng lên UDP; "
+                             "tcp/udp: chỉ thử đường trực tiếp")
     parser.add_argument("--udp-parallel", type=int, default=4,
                         help="Số mảnh UDP tải đồng thời (1–4, mặc định: 4)")
     parser.add_argument("--udp-window", type=int, default=WINDOW,

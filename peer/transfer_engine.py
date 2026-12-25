@@ -1,5 +1,6 @@
 import os
 import json
+import random
 import time
 import socket
 import base64
@@ -21,12 +22,12 @@ from protocol.messages import (
     create_request_msg,
     pack_bitfield
 )
-from .selection import choose_next_piece
+from .selection import choose_next_piece, rank_pieces
 from .connection import PeerConnection
 from .peer_selector import PeerSelector
 from .stats import RateMeter
 from nat.stun_client import STUNClient, NATInfo, NATType
-from nat.relay import open_relay
+from nat.relay import RelayFullError, open_relay
 from protocol.auth import connect_tracker
 
 FAILED_PEER_COOLDOWN = 120.0
@@ -39,7 +40,8 @@ class TransferEngine:
     """
     HEARTBEAT_INTERVAL = 20.0
     PUNCH_RETRY_INTERVAL = 6.0
-    DIRECT_PROBE_TIMEOUT = 20.0
+    PUNCH_SLOW_INTERVAL = 60.0  # Khoảng cách đục lỗ lại tới một peer sau 3 lần hỏng liên tiếp
+    UDP_SILENCE_LIMIT = 5.0  # UDP im lặng lâu hơn mức này thì relay tới peer đó chạy lại
     DIRECT_TCP_PROBE_TIMEOUT = 2.0
     TCP_PIPELINE_DEPTH = 4
     _PRIVATE_LAN_NETWORKS = (
@@ -75,7 +77,6 @@ class TransferEngine:
         self.udp_transfer = udp_transfer
         self.udp_parallel = udp_parallel
         self.strategy = strategy
-        self._udp_session_cancel = threading.Event()
 
         self.is_running = False
         self.lock = threading.Lock()
@@ -84,7 +85,14 @@ class TransferEngine:
         self._last_tracker_error: Optional[str] = None
         self._next_punch_attempt: Dict[str, float] = {}
         self.current_path: Optional[str] = None
-        self._auto_sock: Optional[socket.socket] = None
+        # Trạng thái của chế độ auto
+        self._auto_socks: set[socket.socket] = set()  # Kết nối DIRECT_TCP/RELAY đang mở
+        self._udp_peers: set[str] = set()  # Peer mà phiên UDP đang chạy đã tải được mảnh
+        self._punch_attempts: Dict[str, int] = {}
+        self._punch_busy_until = 0.0
+        self._relay_full = False
+        self._ranked_pieces: List[int] = []  # Mảnh còn thiếu theo thứ tự nên tải, xếp lại mỗi giây
+        self._rank_again_at = 0.0
         self._worker_threads: List[threading.Thread] = []
 
         # Quản lý danh sách các peer đã kết nối
@@ -451,12 +459,66 @@ class TransferEngine:
                 and response.get("type") == MessageType.HANDSHAKE_RESPONSE.value
                 and response.get("info_hash") == self.info_hash)
 
+    def _claim_piece(self, bitfield: List[bool], held: set) -> Optional[int]:
+        """
+        Nhận quyền tải một mảnh còn thiếu mà peer có, để các phiên không tải trùng nhau.
+
+        Khi mọi mảnh đều đã có phiên khác nhận, phiên đang rảnh (``held`` rỗng) tải trùng một
+        mảnh dở dang để peer chậm không kéo dài đoạn cuối.
+
+        Args:
+            bitfield: Các mảnh peer đang có, dài đúng bằng số mảnh của file.
+            held: Các mảnh phiên này đã nhận mà chưa xong.
+
+        Returns:
+            Chỉ số mảnh, hoặc ``None`` nếu lúc này không có gì để nhận.
+        """
+        with self.lock:
+            now = time.monotonic()
+            if now >= self._rank_again_at:
+                self._ranked_pieces = rank_pieces(
+                    self.piece_manager.missing_pieces(),
+                    [info["bitfield"] for info in self.connected_peers.values()], self.strategy)
+                self._rank_again_at = now + 1.0
+            owned = self.piece_manager.bitfield
+            piece_index = next((i for i in self._ranked_pieces if bitfield[i] and not owned[i]
+                                and i not in self.in_flight_pieces), None)
+            if piece_index is None and not held:
+                stuck = [i for i in self._ranked_pieces if bitfield[i] and not owned[i]]
+                piece_index = random.choice(stuck) if stuck else None
+            if piece_index is not None:
+                self.in_flight_pieces.add(piece_index)
+            return piece_index
+
+    def _release_pieces(self, piece_indexes) -> None:
+        with self.lock:
+            self.in_flight_pieces.difference_update(piece_indexes)
+
+    def _track_socket(self, sock: socket.socket) -> None:
+        """Ghi nhớ kết nối để ``stop()`` đóng được ngay; engine đã dừng rồi thì đóng luôn."""
+        with self.lock:
+            self._auto_socks = {s for s in self._auto_socks if s.fileno() != -1} | {sock}
+        if not self.is_running:
+            self._close_auto_sockets()
+
+    def _close_auto_sockets(self) -> None:
+        """Đóng mọi kết nối của chế độ auto để các luồng đang chờ dữ liệu thoát ngay."""
+        with self.lock:
+            socks = list(self._auto_socks)
+        for sock in socks:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+
     def _download_tcp_session(self, sock: socket.socket, peer_id: str, path: str) -> bool:
         """
         Tải các mảnh còn thiếu qua socket direct hoặc relay bằng pipeline FIFO.
 
         Duy trì tối đa ``TCP_PIPELINE_DEPTH`` yêu cầu đang bay, xử lý CHOKE theo
         đúng thứ tự FIFO và luôn giải phóng mọi slot đã reserve trong ``finally``.
+        Kết thúc khi peer không còn mảnh nào cần tải, hoặc khi UDP đã thay được relay.
         Hỗ trợ đồng thời dữ liệu PIECE nhị phân mới và JSON Base64 cũ.
 
         Args:
@@ -467,8 +529,7 @@ class TransferEngine:
         Returns:
             True nếu file đã hoàn tất, False nếu phiên tải lỗi hoặc bị dừng.
         """
-        self.current_path = path
-        self._auto_sock = sock
+        self._track_socket(sock)
         connection = PeerConnection(self.peer_id, peer_id, self.info_hash, "", 0)
         selector = self._selectors[path]
         pending: deque[Tuple[int, float]] = deque()
@@ -477,25 +538,33 @@ class TransferEngine:
             connection.attach_handshaken_socket(sock)
             if not self._has_expected_piece_count(connection):
                 return False
+            ip, port = sock.getpeername()[:2]
+            with self.lock:
+                self.connected_peers[peer_id] = {
+                    "bitfield": connection.bitfield, "ip": ip, "port": port,
+                    "bad_data_count": 0, "path": path,
+                }
             connection.send_interested()
             connection.set_timeout(15.0)
             print(f"[TransferEngine {self.peer_id}] Đường {path} tới {peer_id} sẵn sàng")
 
-            remaining: deque[int] = deque(
-                piece_index
-                for piece_index in self.piece_manager.missing_pieces()
-                if piece_index < len(connection.bitfield) and connection.bitfield[piece_index]
-            )
             target_depth = self.TCP_PIPELINE_DEPTH
             choke_deadline = time.monotonic() + 20.0
 
-            while self.is_running and (remaining or pending):
-                while self.is_running and remaining and len(pending) < target_depth:
-                    next_piece = remaining[0]
+            while self.is_running:
+                while self.is_running and len(pending) < target_depth:
+                    # UDP đang tải tốt từ chính peer này thì relay thôi xin thêm, chỉ nhận nốt phần đã xin.
+                    yielding = path == "RELAY" and self._udp_delivers(peer_id)
+                    next_piece = None if yielding else self._claim_piece(
+                        connection.bitfield, {index for index, _ in pending})
+                    if next_piece is None:
+                        if not pending:
+                            return self.piece_manager.is_complete()
+                        break
                     chosen = selector.select_peer([(peer_id, {})], self._piece_size(next_piece))
                     if chosen is None:
+                        self._release_pieces([next_piece])
                         break
-                    remaining.popleft()
                     # Đưa vào pending ngay sau khi reserve để finally giải phóng nếu gửi lỗi.
                     pending.append((next_piece, time.perf_counter()))
                     if not connection.send_request(next_piece):
@@ -521,7 +590,7 @@ class TransferEngine:
                 expected_piece_idx, started = pending[0]
                 if resp_type == MessageType.CHOKE.value:
                     pending.popleft()
-                    remaining.appendleft(expected_piece_idx)
+                    self._release_pieces([expected_piece_idx])
                     selector.record_choke(peer_id)
                     # Hạ depth về 1 để không bơm thêm REQUEST khi peer đang choke.
                     target_depth = 1
@@ -549,6 +618,8 @@ class TransferEngine:
                     return False
 
                 pending.popleft()
+                self._release_pieces([expected_piece_idx])
+                self.current_path = path
                 elapsed = max(time.perf_counter() - started, 1e-6)
                 selector.record_success(peer_id, len(data), elapsed)
                 target_depth = self.TCP_PIPELINE_DEPTH
@@ -563,9 +634,13 @@ class TransferEngine:
             return self.piece_manager.is_complete()
         except (OSError, EOFError, ValueError) as exc:
             session_failed = True
-            print(f"[TransferEngine {self.peer_id}] Đường {path} lỗi: {exc}")
+            if self.is_running and not self.piece_manager.is_complete():
+                print(f"[TransferEngine {self.peer_id}] Đường {path} tới {peer_id} lỗi: {exc}")
             return False
         finally:
+            self._release_pieces([index for index, _ in pending])
+            with self.lock:
+                self.connected_peers.pop(peer_id, None)
             # Tối đa 1 lần record_failure cho cả phiên lỗi; khi dừng gọn chỉ release slot.
             failure_recorded = False
             while pending:
@@ -575,61 +650,59 @@ class TransferEngine:
                     failure_recorded = True
                 else:
                     selector.release_request(peer_id)
-            if self._auto_sock is sock:
-                self._auto_sock = None
             connection.close()
             sock.close()
 
     def _find_udp_peer(self, peers: List[Dict]) -> Optional[str]:
         """
-        Tìm một seeder có thể kết nối trực tiếp qua UDP (STUN + hole punching).
+        Tìm một seeder đã thông UDP; chưa có thì nhờ tracker cho hai bên đục lỗ ngầm.
 
-        Bỏ qua ngay khi phát hiện NAT đối xứng (``NATType.SYMMETRIC``) để chuyển
-        thẳng sang relay mà không chờ hết ``DIRECT_PROBE_TIMEOUT``.
+        Không chờ kết quả nên được gọi lặp lại trong lúc đường khác đang tải. Mỗi lúc chỉ đục lỗ
+        tới một peer vì ``HolePunchManager`` làm tuần tự; xếp hàng thì hai bên lệch giờ nhau.
+        NAT đối xứng (``NATType.SYMMETRIC``) được bỏ qua.
 
         Args:
             peers: Danh sách peer nhận được từ tracker.
 
         Returns:
-            ``peer_id`` của seeder đã đục lỗ UDP thành công, hoặc ``None`` nếu không có.
+            ``peer_id`` của seeder đã đục lỗ UDP thành công, hoặc ``None`` nếu chưa có.
         """
         if not (self.nat_info and self.udp_transfer and self.signal_channel
                 and self.signal_channel.is_connected):
             return None
         if self.nat_info.nat_type == NATType.SYMMETRIC:
-            print(f"[TransferEngine {self.peer_id}] NAT đối xứng (SYMMETRIC); "
-                  "bỏ qua thử DIRECT_UDP, chuyển RELAY")
             return None
-        candidates = [p for p in peers if p.get("left") == 0
+        candidates = [p["peer_id"] for p in peers if isinstance(p.get("peer_id"), str)
+                      and p.get("left") == 0
                       and isinstance(p.get("udp_port"), int) and p["udp_port"] > 0]
-        if not candidates:
-            return None
-        deadline = min(time.monotonic() + self.DIRECT_PROBE_TIMEOUT,
-                       getattr(self, "_route_deadline", float("inf")))
-        attempts: Dict[str, int] = {}
-        while self.is_running and time.monotonic() < deadline:
-            for peer in candidates:
-                peer_id = peer.get("peer_id")
-                if not isinstance(peer_id, str):
-                    continue
-                if self.udp_transfer.manager.get_endpoint(peer_id):
-                    return peer_id
-                now = time.monotonic()
-                if (attempts.get(peer_id, 0) < 3
-                        and now >= self._next_punch_attempt.get(peer_id, 0)):
-                    attempts[peer_id] = attempts.get(peer_id, 0) + 1
-                    self._next_punch_attempt[peer_id] = now + self.PUNCH_RETRY_INTERVAL
-                    print(f"[TransferEngine {self.peer_id}] Thử DIRECT_UDP tới {peer_id} "
-                          f"{attempts[peer_id]}/3")
-                    self.signal_channel.request_punch(peer_id)
-            if not self.signal_channel.is_connected:
-                break
-            # Poll 0.25s giúp bắt được endpoint ngay sau khi hole punch vừa xong.
-            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
-        if self.is_running:  # Tạm dừng thì không phải lỗi đường truyền
-            print(f"[TransferEngine {self.peer_id}] DIRECT_UDP không khả dụng sau "
-                  f"tối đa {self.DIRECT_PROBE_TIMEOUT:.0f} giây; chuyển RELAY")
+        now = time.monotonic()
+        due = []
+        manager = self.udp_transfer.manager
+        for peer_id in self._selectors["DIRECT_UDP"].available_peers(candidates):
+            # Đường im lâu (như khi tạm dừng) thì NAT có thể đã đóng lỗ: đục lại, đừng chờ hết giờ trên lỗ cũ.
+            if (manager.get_endpoint(peer_id)
+                    and now - manager.last_heard(peer_id) < manager.KEEPALIVE_INTERVAL):
+                self._punch_busy_until = 0.0
+                return peer_id
+            if now >= self._next_punch_attempt.get(peer_id, 0.0):
+                due.append(peer_id)
+        if due and now >= self._punch_busy_until:
+            peer_id = min(due, key=lambda p_id: self._punch_attempts.get(p_id, 0))
+            attempt = self._punch_attempts[peer_id] = self._punch_attempts.get(peer_id, 0) + 1
+            self._punch_busy_until = now + self.PUNCH_RETRY_INTERVAL
+            self._next_punch_attempt[peer_id] = now + (
+                self.PUNCH_RETRY_INTERVAL if attempt < 3 else self.PUNCH_SLOW_INTERVAL)
+            print(f"[TransferEngine {self.peer_id}] Thử DIRECT_UDP tới {peer_id}, lần {attempt}")
+            self.signal_channel.request_punch(peer_id)
         return None
+
+    def _udp_delivers(self, peer_id: str) -> bool:
+        """Phiên UDP tới peer đã tải được mảnh và vẫn còn gói tới trong vài giây gần đây."""
+        with self.lock:
+            if peer_id not in self._udp_peers:
+                return False
+        silence = time.monotonic() - self.udp_transfer.manager.last_heard(peer_id)
+        return silence < self.UDP_SILENCE_LIMIT
 
     def _download_udp_session(self, peer_id: str | List[str]) -> bool:
         if self.udp_transfer is None:
@@ -637,11 +710,13 @@ class TransferEngine:
         peer_ids = [peer_id] if isinstance(peer_id, str) else list(dict.fromkeys(peer_id))
         if not peer_ids:
             return False
-        self.current_path = "DIRECT_UDP"
         print(f"[TransferEngine {self.peer_id}] DIRECT_UDP: {len(peer_ids)} peer, "
               f"{self.udp_parallel} mảnh song song")
         selector = self._selectors["DIRECT_UDP"]
-        missing = iter(self.piece_manager.missing_pieces())
+        everything = [True] * self.piece_manager.num_pieces  # Chỉ tải UDP từ seeder
+        cancel = threading.Event()
+        network = self.nat_info  # Client thay bằng đối tượng mới khi máy đổi mạng
+        held: set[int] = set()
         started = time.monotonic()
         verified_bytes = 0
         failed = False
@@ -664,19 +739,26 @@ class TransferEngine:
                 chosen_id = selected[0]
                 future = pool.submit(self.udp_transfer.request_piece,
                                      chosen_id, self.info_hash, piece_index, size,
-                                     cancel_event=self._udp_session_cancel)
+                                     cancel_event=cancel)
                 active[future] = (piece_index, attempt, chosen_id, time.perf_counter())
                 return True
 
-            for _ in range(self.udp_parallel):
-                piece_index = next(missing, None)
-                if piece_index is None:
-                    break
-                if not submit(piece_index, 1):
-                    failed = True
-                    break
+            def refill() -> bool:
+                """Nhận thêm mảnh cho đủ số tải song song; False khi phải bỏ phiên."""
+                while len(active) < self.udp_parallel:
+                    piece_index = self._claim_piece(everything, held)
+                    if piece_index is None:
+                        return True
+                    held.add(piece_index)
+                    if not submit(piece_index, 1):
+                        return False
+                return True
 
-            while active and self.is_running and not self._udp_session_cancel.is_set():
+            failed = not refill()
+            while active and self.is_running and not self.piece_manager.is_complete():
+                if self.nat_info is not network:
+                    failed = True  # Lỗ NAT cũ đã chết: bỏ ngay để đục lại, không chờ hết giờ từng mảnh
+                    break
                 done, _ = wait(active, timeout=0.2, return_when=FIRST_COMPLETED)
                 for future in done:
                     piece_index, attempt, chosen_id, request_started = active.pop(future)
@@ -686,10 +768,15 @@ class TransferEngine:
                         print(f"[TransferEngine {self.peer_id}] DIRECT_UDP mảnh "
                               f"{piece_index} lỗi: {exc}")
                         data = None
-                    if not self.is_running or self._udp_session_cancel.is_set():
+                    if not self.is_running:
                         selector.record_failure(chosen_id)
                         break
                     if data is not None and self.piece_manager.write_piece(piece_index, data):
+                        held.discard(piece_index)
+                        self._release_pieces([piece_index])
+                        with self.lock:
+                            self._udp_peers.add(chosen_id)
+                        self.current_path = "DIRECT_UDP"
                         elapsed = max(time.perf_counter() - request_started, 1e-6)
                         selector.record_success(chosen_id, len(data), elapsed)
                         self._record_rate(chosen_id, len(data))
@@ -699,8 +786,7 @@ class TransferEngine:
                             self.peer_node.broadcast_have(piece_index)
                         print(f"[TransferEngine {self.peer_id}] Piece {piece_index} ✓ DIRECT_UDP "
                               f"({self.piece_manager.progress_percentage():.1f}%)")
-                        next_piece = next(missing, None)
-                        if next_piece is not None and not submit(next_piece, 1):
+                        if not refill():
                             failed = True
                     else:
                         selector.record_failure(chosen_id)
@@ -711,17 +797,18 @@ class TransferEngine:
                                 failed = True
                         else:
                             failed = True
-                            self._udp_session_cancel.set()
                             break
                 if failed:
-                    self._udp_session_cancel.set()
                     break
             if active:
-                self._udp_session_cancel.set()
+                cancel.set()
                 for future, (_, _, chosen_id, _) in list(active.items()):
                     future.cancel()
                     selector.record_failure(chosen_id)
                 active.clear()
+        self._release_pieces(held)
+        with self.lock:
+            self._udp_peers.difference_update(peer_ids)
 
         elapsed = time.monotonic() - started
         rate = verified_bytes * 8 / 1_000_000 / elapsed if elapsed > 0 else 0
@@ -732,9 +819,83 @@ class TransferEngine:
             print(f"[TransferEngine {self.peer_id}] DIRECT_UDP bị đứt; chuyển RELAY")
         return not failed and self.is_running and self.piece_manager.is_complete()
 
+    def _auto_udp_session(self, peer_id: str) -> None:
+        """Tải qua UDP tới khi xong hoặc đứt; đứt hẳn thì bỏ endpoint cũ để đục lỗ lại từ đầu."""
+        received = self._received_from(peer_id)
+        self._download_udp_session(peer_id)
+        if self.is_running and not self.piece_manager.is_complete():
+            if self._received_from(peer_id) > received:
+                self._punch_attempts.pop(peer_id, None)  # Đường từng tốt: thử lại nhanh
+            manager = self.udp_transfer.manager
+            if time.monotonic() - manager.last_heard(peer_id) >= self.UDP_SILENCE_LIMIT:
+                manager.forget_endpoint(peer_id)
+                self._selectors["DIRECT_UDP"].forget_peer(peer_id)
+
+    def _received_from(self, peer_id: str) -> int:
+        """Số byte hợp lệ đã nhận từ peer qua mọi đường."""
+        with self.lock:
+            meter = self.peer_meters.get(peer_id)
+        return meter.total if meter else 0
+
+    def _auto_peer_loop(self, peer: Dict, use_relay: bool) -> None:
+        """
+        Tải từ một peer qua TCP: nối thẳng nếu được, không thì qua relay ngay, không chờ đục lỗ.
+
+        Relay nhường khi UDP tới peer này đã tải được mảnh và chạy lại khi UDP im lặng. Luồng
+        kết thúc khi peer không đưa thêm được gì; ``_auto_worker_loop`` thử lại ở lượt sau.
+
+        Args:
+            peer: Thông tin peer từ tracker.
+            use_relay: Được dùng relay tới peer này khi không nối thẳng được.
+
+        Returns:
+            None.
+        """
+        sock = None
+        peer_id, ip, port = peer["peer_id"], peer.get("ip"), peer.get("port")
+        try_direct = isinstance(port, int) and 1 <= port <= 65535 and self._should_try_direct_tcp(peer)
+        try:
+            while self.is_running and not self.piece_manager.is_complete():
+                if self._udp_delivers(peer_id):
+                    time.sleep(0.25)
+                    continue
+                received = self._received_from(peer_id)
+                sock, path = None, "DIRECT_TCP"
+                if try_direct:
+                    sock = self._connect_and_handshake(ip, port, timeout=self.DIRECT_TCP_PROBE_TIMEOUT)
+                    if not self.is_running:
+                        break
+                if sock is None:
+                    if not use_relay:
+                        break
+                    try_direct, path = False, "RELAY"
+                    print(f"[TransferEngine {self.peer_id}] Chưa có đường thẳng tới {peer_id}; chuyển RELAY")
+                    sock = open_relay(self.tracker_host, self.tracker_port,
+                                      self.peer_id, peer_id, self.info_hash,
+                                      on_socket=self._track_socket)
+                    if not self._handshake_existing_socket(sock):
+                        raise ConnectionError("Handshake qua relay thất bại")
+                self._download_tcp_session(sock, peer_id, path)
+                if self._received_from(peer_id) == received and not self._udp_delivers(peer_id):
+                    break
+        except (OSError, EOFError, ValueError) as exc:
+            if self.is_running and not self.piece_manager.is_complete():
+                print(f"[TransferEngine {self.peer_id}] RELAY tới {peer_id} lỗi: {exc}")
+            if isinstance(exc, RelayFullError):
+                self._relay_full = True
+                return
+        finally:
+            if sock is not None:
+                sock.close()
+        if self.is_running and not self.piece_manager.is_complete():
+            self._selectors["RELAY"].record_failure(peer_id)  # Lượt sau ưu tiên peer khác
+
     def _auto_worker_loop(self) -> None:
         """
-        Tự động dò đường tải theo thứ tự ``DIRECT_TCP`` → ``DIRECT_UDP`` → ``RELAY``.
+        Tải từ nhiều seeder cùng lúc, mỗi peer một luồng ``_auto_peer_loop`` (tối đa ``max_workers``).
+
+        Dữ liệu chạy ngay qua ``DIRECT_TCP`` hoặc ``RELAY``; trong lúc đó UDP được đục lỗ ngầm,
+        thông tới peer nào thì phiên UDP của peer đó thay relay.
 
         Args:
             Không có.
@@ -742,86 +903,71 @@ class TransferEngine:
         Returns:
             None.
         """
-        self._route_deadline = time.monotonic() + self.DIRECT_PROBE_TIMEOUT
+        peers: List[Dict] = []
         while self.is_running and not self.piece_manager.is_complete():
             peers = self._announce_to_tracker()
             if peers:
                 break
             time.sleep(2.0)
-        if not self.is_running or self.piece_manager.is_complete():
-            return
+        if self.nat_info and self.nat_info.nat_type == NATType.SYMMETRIC:
+            print(f"[TransferEngine {self.peer_id}] NAT đối xứng (SYMMETRIC); không thử DIRECT_UDP")
 
-        first_piece = next(iter(self.piece_manager.missing_pieces()), 0)
-        piece_size = max(1, self._piece_size(first_piece))
-        ranked_tcp = self._selectors["DIRECT_TCP"].rank_peers(
-            [(p.get("peer_id"), p) for p in peers if isinstance(p.get("peer_id"), str)],
-            piece_size)
-        for _, peer in ranked_tcp:
-            if not self.is_running:
-                return
-            if time.monotonic() >= self._route_deadline:
-                break
-            peer_id, ip, port = peer.get("peer_id"), peer.get("ip"), peer.get("port")
-            if not (isinstance(peer_id, str) and isinstance(ip, str)
-                    and isinstance(port, int) and 1 <= port <= 65535):
-                continue
-            if not self._should_try_direct_tcp(peer):
-                print(f"[TransferEngine {self.peer_id}] Bỏ qua DIRECT_TCP tới {peer_id} "
-                      f"({ip}:{port}) vì khác mạng NAT")
-                continue
-            sock = self._connect_and_handshake(ip, port, timeout=self.DIRECT_TCP_PROBE_TIMEOUT)
-            if sock and self._download_tcp_session(sock, peer_id, "DIRECT_TCP"):
-                return
-        if not self.is_running:
-            return
-
-        if self.nat_info and self.signal_channel and self.signal_channel.is_connected:
-            udp_peer = self._find_udp_peer(peers)
-            udp_peers = ([udp_peer] + [p.get("peer_id") for p in peers
-                         if p.get("peer_id") != udp_peer
-                         and self.udp_transfer.manager.get_endpoint(p.get("peer_id", ""))]
-                         if udp_peer else [])
-            if udp_peers and self._download_udp_session(udp_peers):
-                return
-        else:
-            print(f"[TransferEngine {self.peer_id}] Không có đường UDP; chuyển RELAY")
-
+        streams: Dict[str, threading.Thread] = {}
+        udp_sessions: Dict[str, threading.Thread] = {}
         no_progress = 0
         while self.is_running and not self.piece_manager.is_complete() and no_progress < 10:
             before = self.piece_manager.completed_pieces_count()
-            peers = self._announce_to_tracker()
-            ranked_relay = self._selectors["RELAY"].rank_peers(
-                [(p.get("peer_id"), p) for p in peers if isinstance(p.get("peer_id"), str)],
-                piece_size)
-            for _, peer in ranked_relay:
-                peer_id = peer.get("peer_id")
-                if not isinstance(peer_id, str):
-                    continue
-                try:
-                    self.current_path = "RELAY"
-                    sock = open_relay(self.tracker_host, self.tracker_port,
-                                      self.peer_id, peer_id, self.info_hash,
-                                      on_socket=lambda connected: setattr(self, "_auto_sock", connected))
-                    if not self.is_running:
-                        sock.close()
-                        return
-                    if not self._handshake_existing_socket(sock):
-                        sock.close()
-                        raise ConnectionError("Handshake qua relay thất bại")
-                    if self._download_tcp_session(sock, peer_id, "RELAY"):
-                        return
-                except (OSError, ConnectionError, PermissionError) as exc:
-                    print(f"[TransferEngine {self.peer_id}] RELAY tới {peer_id} lỗi: {exc}")
-                finally:
-                    if self._auto_sock is not None and self._auto_sock.fileno() == -1:
-                        self._auto_sock = None
-            after = self.piece_manager.completed_pieces_count()
-            no_progress = 0 if after > before else no_progress + 1
-            if not self.piece_manager.is_complete():
-                time.sleep(2.0)
+            self._relay_full = False
+            ranked = self._selectors["RELAY"].rank_peers(
+                [(p["peer_id"], p) for p in peers if isinstance(p.get("peer_id"), str)],
+                max(1, self.piece_manager.piece_length))
+            ranked.sort(key=lambda item: item[1].get("left") != 0)  # Seeder trước, trong nhóm giữ thứ hạng
+            has_seeder = any(p.get("left") == 0 for _, p in ranked)
+            chosen = {p_id: p for p_id, p in ranked if p_id in streams}
+            for p_id, peer in ranked:
+                if p_id not in streams and len(streams) < self.max_workers:
+                    chosen[p_id] = peer
+                    # Chỗ trên relay có hạn: còn seeder thì không relay tới máy đang tải dở như mình.
+                    use_relay = peer.get("left") == 0 or not has_seeder
+                    streams[p_id] = threading.Thread(target=self._auto_peer_loop,
+                                                     args=(peer, use_relay), daemon=True)
+                    streams[p_id].start()
+
+            round_end = time.monotonic() + self.HEARTBEAT_INTERVAL
+            while self.is_running and not self.piece_manager.is_complete():
+                time.sleep(0.25)
+                streams = {p_id: t for p_id, t in streams.items() if t.is_alive()}
+                udp_sessions = {p_id: t for p_id, t in udp_sessions.items() if t.is_alive()}
+                with self.lock:
+                    direct = {p_id for p_id, info in self.connected_peers.items()
+                              if info.get("path") == "DIRECT_TCP"}
+                udp_peer = self._find_udp_peer([p for p_id, p in chosen.items()
+                                                if p_id not in udp_sessions and p_id not in direct])
+                if udp_peer and not self.piece_manager.is_complete():
+                    udp_sessions[udp_peer] = threading.Thread(target=self._auto_udp_session,
+                                                              args=(udp_peer,), daemon=True)
+                    udp_sessions[udp_peer].start()
+                if not (streams or udp_sessions) or time.monotonic() >= round_end:
+                    break
+                if not self._relay_full and any(p.get("left") == 0 and p_id not in streams
+                                                for p_id, p in chosen.items()):
+                    round_end = min(round_end, time.monotonic() + 2.0)  # Mất một seeder: thử lại sớm
+
+            if streams or udp_sessions or self.piece_manager.completed_pieces_count() > before:
+                no_progress = 0
+            elif self.tracker_ok is not False and not self._relay_full:
+                no_progress += 1  # Mất mạng hay relay hết chỗ thì chờ tiếp, không tính là hỏng
+            if self.is_running and not self.piece_manager.is_complete() and no_progress < 10:
+                if not (streams or udp_sessions):
+                    time.sleep(2.0)
+                peers = self._announce_to_tracker()
+
         if self.is_running and not self.piece_manager.is_complete():
             print(f"[TransferEngine {self.peer_id}] Không tải được qua RELAY sau 10 lượt")
             self.is_running = False
+        self._close_auto_sockets()
+        for thread in (*streams.values(), *udp_sessions.values()):
+            thread.join(timeout=2.0)
 
     def _worker_loop(self, worker_id: int) -> None:
         """Worker chọn piece, tải piece và tự quản lý các socket của mình."""
@@ -1195,7 +1341,11 @@ class TransferEngine:
 
         with self.lock:
             peers = []
-            for p_id, info in self.connected_peers.items():
+            active = dict(self.connected_peers)
+            for p_id in self._udp_peers:
+                ip, port = self.udp_transfer.manager.get_endpoint(p_id) or ("", 0)
+                active[p_id] = {"bitfield": [True] * pm.num_pieces, "ip": ip, "port": port}
+            for p_id, info in active.items():
                 bf = info.get("bitfield") or []
                 meter = self.peer_meters.get(p_id)
                 peers.append({
@@ -1236,14 +1386,8 @@ class TransferEngine:
         if (not self.piece_manager.is_complete()
                 and (was_running or not os.path.exists(self.progress_file))):
             self._save_progress()
-        self._udp_session_cancel.set()
         self._announce_stop.set()
-        if self._auto_sock is not None:
-            try:
-                self._auto_sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            self._auto_sock.close()
+        self._close_auto_sockets()
         if self._announce_thread and self._announce_thread is not threading.current_thread():
             self._announce_thread.join()
         with self.lock:
