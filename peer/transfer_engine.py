@@ -104,6 +104,8 @@ class TransferEngine:
 
         # Quản lý danh sách các peer đã kết nối
         self.connected_peers: Dict[str, Dict] = {}
+        # Peer đang gửi mảnh ở chế độ auto/udp (không qua connected_peers); chỉ dùng cho giao diện.
+        self._session_peers: Dict[str, Dict] = {}
         self._selectors = {path: PeerSelector() for path in
                            ("DIRECT_TCP", "DIRECT_UDP", "RELAY")}
         self.peer_selector = self._selectors["DIRECT_TCP"]
@@ -644,6 +646,10 @@ class TransferEngine:
             connection.attach_handshaken_socket(sock)
             if not self._has_expected_piece_count(connection):
                 return False
+            # Socket relay nối tới tracker nên IP của nó không phải IP của peer.
+            ip = sock.getpeername()[0] if path == "DIRECT_TCP" else None
+            with self.lock:
+                self._session_peers[peer_id] = {"ip": ip, "bitfield": connection.bitfield}
             connection.send_interested()
             connection.set_timeout(15.0)
             print(f"[TransferEngine {self.peer_id}] Đường {path} tới {peer_id} sẵn sàng")
@@ -745,6 +751,8 @@ class TransferEngine:
                     selector.release_request(peer_id)
             if self._auto_sock is sock:
                 self._auto_sock = None
+            with self.lock:
+                self._session_peers.pop(peer_id, None)
             connection.close()
             sock.close()
 
@@ -804,6 +812,22 @@ class TransferEngine:
         peer_ids = [peer_id] if isinstance(peer_id, str) else list(dict.fromkeys(peer_id))
         if not peer_ids:
             return False
+        # UDP chỉ tải từ seeder nên mỗi peer có đủ mọi mảnh.
+        manager = getattr(self.udp_transfer, "manager", None)
+        endpoints = {pid: manager.get_endpoint(pid) if manager else None for pid in peer_ids}
+        with self.lock:
+            for pid, endpoint in endpoints.items():
+                self._session_peers[pid] = {"ip": endpoint[0] if endpoint else None,
+                                            "bitfield": [True] * self.piece_manager.num_pieces}
+        try:
+            return self._run_udp_session(peer_ids)
+        finally:
+            with self.lock:
+                for pid in peer_ids:
+                    self._session_peers.pop(pid, None)
+
+    def _run_udp_session(self, peer_ids: List[str]) -> bool:
+        """Tải các mảnh còn thiếu từ những seeder đã đục lỗ UDP thành công."""
         self._set_path("DIRECT_UDP")
         print(f"[TransferEngine {self.peer_id}] DIRECT_UDP: {len(peer_ids)} peer, "
               f"{self.udp_parallel} mảnh song song")
@@ -1366,7 +1390,7 @@ class TransferEngine:
 
         with self.lock:
             peers = []
-            for p_id, info in self.connected_peers.items():
+            for p_id, info in {**self._session_peers, **self.connected_peers}.items():
                 bf = info.get("bitfield") or []
                 meter = self.peer_meters.get(p_id)
                 peers.append({

@@ -221,7 +221,7 @@ function renderDetail(t) {
       ? peerTable(`Đang tải từ ${t.download_peers.length} peer`,
         ["Peer", "Có mảnh", "Tốc độ", "Đã nhận"],
         t.download_peers.map((p) => [
-          `${esc(p.peer_id)} <span class="muted">· ${esc(p.ip)}</span>`,
+          `${esc(p.peer_id)}${p.ip ? ` <span class="muted">· ${esc(p.ip)}</span>` : ""}`,
           `${p.have}/${t.num_pieces}`,
           p.rate > 0 ? fmtRate(p.rate) : `<span class="muted">chờ</span>`,
           fmtBytes(p.received),
