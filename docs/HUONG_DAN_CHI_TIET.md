@@ -283,6 +283,25 @@ sequenceDiagram
 
 ---
 
+## PHẦN 6: GIAO DIỆN DESKTOP (`app/`)
+
+Giao diện chạy qua `pywebview`, nối JavaScript với Python qua hai lớp cầu nối `PeerApi` và `TrackerApi`.
+
+### 6.1. App Peer (`app/config.py`, `app/peer_api.py`, `app/ui/peer.html`, `app/ui/peer.js`)
+- **Tracker mặc định**: `DEFAULTS["tracker_host"]` trong `app/config.py` (và mặc định của `run_client.py`) trỏ tới `54.206.125.121:8000`; cấu hình cũ đang lưu IP cũ `32.236.238.77` được tự động chuyển sang IP mới khi mở app (IP người dùng tự nhập khác vẫn giữ nguyên).
+- **Public IP & Loại NAT**: `P2PClient.snapshot()` trả thêm `nat_info` (gồm `public_ip`, `public_port`, `nat_type`, `nat_label`, `can_hole_punch`) để hiển thị ngay trên thanh trên cùng và mục Cài đặt. Nút **Kiểm tra NAT** gọi `PeerApi.check_nat()` → `P2PClient.check_nat()`, chạy `STUNClient(local_port=0).get_nat_info()` trên cổng tạm để không đụng socket UDP đang mở của `HolePunchManager`: giữ nguyên `public_port` đang hoạt động khi cùng IP, không ghi đè trạng thái tốt bằng lỗi STUN tạm thời (`BLOCKED`/`UNKNOWN`), và không gán `public_port=0` vào `self.nat_info` của `TransferEngine`.
+- **Bản đồ mảnh (Piece Map)**: `TransferEngine.snapshot()` trả thêm `in_flight_pieces`; `P2PClient.snapshot()` mã hóa trạng thái mảnh thành chuỗi `piece_states` tối đa 200 ô (`_encode_piece_map()`: `0` thiếu, `1` đã có, `2` đang tải, `3` có một phần khi gộp ô) để `peer.js` vẽ heatmap nhẹ ngay cả với file nhiều nghìn mảnh.
+- **Giới hạn tốc độ upload (`upload_limit_kbps`)**: Cấu hình `0` (không giới hạn) hoặc `128–1.000.000` KB/s trong Cài đặt nâng cao (mức sàn `128 KB/s` giữ thời gian gửi mảnh lớn nhất 1 MiB dưới timeout đọc 15s của chế độ `auto`). `PeerApi.save_settings()` gọi `P2PClient.set_upload_rate_limit()` áp dụng trực tiếp lên `PeerNode.upload_rate_limit` mà không cần khởi động lại app (áp dụng cho luồng upload TCP/Relay; `PeerNode` ngủ từng lát ngắn tối đa `0.1s` để phản hồi nhanh khi đổi giới hạn hoặc dừng node).
+- **Kiểm tra SHA-256 trên UI**: Nút **Kiểm tra SHA-256** gọi `PeerApi.verify_integrity(info_hash)` → `P2PClient.verify_task_integrity(info_hash)`, đọc từng mảnh trên đĩa ngoài lock để xác minh toàn bộ mảnh (hỗ trợ cả file đơn lẫn thư mục nhiều file), phân biệt rõ mảnh chưa tải (`missing_count`) với mảnh bị hỏng (`corrupted_count`) và trả mã SHA-256 toàn tệp (file đơn toàn vẹn) kèm nút sao chép.
+- **Xuất nhật ký `.log`**: Nút **Xuất .log** trong mục Nhật ký gọi `PeerApi.export_logs()`, xuất toàn bộ dòng log trong `LogBuffer` ra file UTF-8 (hộp thoại lưu khi chạy cửa sổ, hoặc `<data_dir>/logs/` khi chạy không cửa sổ).
+
+### 6.2. App Tracker Admin (`app/tracker_api.py`, `app/ui/tracker.html`, `app/ui/tracker.js`, `app/ui/chart.js`)
+- **Nối số liệu từ `tracker/stats.py`**: `TrackerApi.get_state()` giữ nguyên `state` (tương thích ngược) và bổ sung `stats = collect_stats(self._server)`.
+- **Tổng quan & Biểu đồ Relay**: Hiển thị số kênh **Signal Channel** đang nối, **Phiên Relay** (`active / max`), **Tốc độ Relay** và **Tổng dữ liệu Relay**, kèm biểu đồ băng thông Relay trực tiếp (tái sử dụng `SpeedChart` ở chế độ đơn tuyến `{ single: true }`) và bảng **Phiên Relay đang chạy**.
+- **Bảng Peer mở rộng**: Ghép `stats.peers` theo `peer_id` vào bảng Peer của từng swarm để hiển thị `Public IP` (kèm LAN), loại `NAT`, trạng thái `Signal Channel` và dung lượng/tốc độ `Relay` theo từng peer; khi chưa có swarm nào vẫn hiển thị danh sách peer đang nối Signal Channel.
+
+---
+
 ## SƠ ĐỒ TRỰC QUAN HÓA KIẾN TRÚC & CODEBASE
 
 - **Sơ đồ kiến trúc tổng thể (Archify)**: [architecture.html](architecture.html) — sơ đồ tương tác kèm trích dẫn mã nguồn, ranh giới tiến trình và luồng fallback 3 tầng (`Direct TCP` → `UDP Hole Punch` → `TCP Relay`).

@@ -48,7 +48,7 @@ def parse_args(argv=None):
     """
     parser = argparse.ArgumentParser(description="P2P client chia sẻ file")
     parser.add_argument("listen_port", nargs="?", type=int, default=6881)
-    parser.add_argument("tracker_host", nargs="?", default="32.236.238.77",
+    parser.add_argument("tracker_host", nargs="?", default="54.206.125.121",
                         help="Địa chỉ Tracker/Relay (IPv4 hoặc host:port trên VPS)")
     parser.add_argument(
         "--tracker-port",

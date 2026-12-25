@@ -1,10 +1,11 @@
+import hashlib
 import json
 import os
 import secrets
 import socket
 import threading
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Set
 
 from protocol.auth import connect_tracker
 from protocol.messages import MessageType, create_get_peers_msg, recv_msg, send_msg, unpack_bitfield
@@ -56,6 +57,77 @@ STATE_PAUSED = "paused"
 STATE_SEEDING = "seeding"
 STATE_ERROR = "error"
 
+# Giới hạn số ô vẽ bản đồ mảnh gửi qua JSON mỗi giây để giữ DOM và băng thông cục bộ nhẹ.
+PIECE_MAP_MAX_CELLS = 200
+
+
+def _encode_piece_map(bitfield: List[bool], in_flight: Set[int],
+                      max_cells: int = PIECE_MAP_MAX_CELLS) -> str:
+    """Mã hóa trạng thái từng mảnh thành chuỗi ngắn cho bản đồ mảnh trên giao diện.
+
+    Quy ước ký tự: ``"1"`` đã có đủ, ``"2"`` đang tải, ``"3"`` có một phần (khi gộp ô),
+    ``"0"`` còn thiếu.
+
+    Args:
+        bitfield: Danh sách boolean đánh dấu các mảnh đã xác minh SHA-256.
+        in_flight: Tập chỉ số mảnh đang được tải về.
+        max_cells: Số ô hiển thị tối đa (mặc định 200).
+
+    Returns:
+        Chuỗi ký tự trạng thái có độ dài ``min(len(bitfield), max_cells)``.
+    """
+    total = len(bitfield)
+    if total == 0 or max_cells <= 0:
+        return ""
+    if total <= max_cells:
+        return "".join(
+            "1" if bitfield[i] else ("2" if i in in_flight else "0")
+            for i in range(total)
+        )
+    # Gộp đều các mảnh liên tiếp vào max_cells ô; ưu tiên đánh dấu ô có mảnh đang tải.
+    cells: List[str] = []
+    for cell in range(max_cells):
+        start = (cell * total) // max_cells
+        end = ((cell + 1) * total) // max_cells
+        owned = 0
+        downloading = False
+        for idx in range(start, end):
+            if bitfield[idx]:
+                owned += 1
+            elif idx in in_flight:
+                downloading = True
+        span = end - start
+        if owned == span:
+            cells.append("1")
+        elif downloading:
+            cells.append("2")
+        elif owned > 0:
+            cells.append("3")
+        else:
+            cells.append("0")
+    return "".join(cells)
+
+
+def _format_nat_detail(nat_info: Optional[NATInfo]) -> Optional[Dict]:
+    """Chuyển ``NATInfo`` thành từ điển gọn, an toàn JSON cho giao diện.
+
+    Args:
+        nat_info: Kết quả STUN hiện tại hoặc ``None``.
+
+    Returns:
+        Từ điển gồm ``public_ip``, ``public_port``, ``nat_type``, ``nat_label``,
+        ``can_hole_punch``; trả ``None`` nếu chưa có thông tin NAT.
+    """
+    if nat_info is None:
+        return None
+    return {
+        "public_ip": nat_info.public_ip,
+        "public_port": nat_info.public_port,
+        "nat_type": nat_info.nat_type.value,
+        "nat_label": str(nat_info.nat_type),
+        "can_hole_punch": nat_info.nat_type.can_hole_punch(),
+    }
+
 
 class P2PClient:
     """
@@ -75,6 +147,7 @@ class P2PClient:
                  measurement_window: float = 30.0,
                  max_workers: int = 4,
                  backup_trackers: Optional[List[Tracker]] = None,
+                 upload_rate_limit: Optional[float] = None,
                  encrypt: bool = True):
         """Khởi tạo cấu hình và các thành phần cốt lõi của P2PClient.
 
@@ -94,6 +167,7 @@ class P2PClient:
             max_workers: Số peer tải cùng lúc cho mỗi file (chế độ tcp: số luồng tải).
             backup_trackers: Các tracker dự phòng ``[(host, port), ...]``; peer ANNOUNCE tới
                 tất cả và giữ kênh signal tới tất cả, nên tracker chính sập vẫn chạy được.
+            upload_rate_limit: Giới hạn tốc độ upload (byte/giây) cho TCP/Relay; ``None`` = không giới hạn.
             encrypt: False để bỏ mã hóa khi nối thẳng với peer cũng tắt; relay luôn mã hóa.
 
         Returns:
@@ -105,9 +179,12 @@ class P2PClient:
             raise ValueError("udp_parallel phải trong khoảng 1–4")
         if not isinstance(udp_window, int) or not MIN_WINDOW <= udp_window <= MAX_WINDOW:
             raise ValueError(f"udp_window phải trong khoảng {MIN_WINDOW}–{MAX_WINDOW}")
+        if upload_rate_limit is not None and upload_rate_limit <= 0:
+            raise ValueError("upload_rate_limit phải lớn hơn 0 hoặc None")
         self.transport = transport
         self.udp_parallel = udp_parallel
         self.encrypt = encrypt
+        self.upload_rate_limit = float(upload_rate_limit) if upload_rate_limit is not None else None
         self.peer_id = peer_id or f"peer_{secrets.token_hex(8)}"
         self.listen_port = listen_port
         self.tracker_host = tracker_host
@@ -126,14 +203,19 @@ class P2PClient:
         self.my_ip = advertise_ip if advertise_ip is not None else get_local_ip()
 
         # PeerNode bind 0.0.0.0 → chấp nhận kết nối từ mọi interface
+        # shortcut: upload_rate_limit hiện áp dụng cho TCP/Relay trong PeerNode, chưa giới hạn UDP trực tiếp.
         self.node = PeerNode(peer_id=self.peer_id, host="0.0.0.0", port=listen_port,
                              regular_slots=regular_slots,
                              optimistic_slots=optimistic_slots,
                              choking_interval=choking_interval,
-                             measurement_window=measurement_window, encrypt=encrypt)
+                             measurement_window=measurement_window,
+                             upload_rate_limit=self.upload_rate_limit,
+                             encrypt=encrypt)
 
         # Kết quả STUN — None trước khi start() được gọi
         self.nat_info: Optional[NATInfo] = None
+        # Kết quả lần bấm "Kiểm tra NAT" gần nhất (tách riêng để không làm sai endpoint đang chạy)
+        self._last_nat_check: Optional[NATInfo] = None
 
         # Kênh signal persistent tới mọi tracker (SignalHub) — None cho đến khi start()
         self._signal_channel: Optional[SignalHub] = None
@@ -337,6 +419,9 @@ class P2PClient:
         nat_info = NATInfo(ip, port, local_ip, self.listen_port, nat_type)
         with self._lock:
             self.nat_info = nat_info
+            # Bỏ kết quả đo NAT cũ khi mạng vừa thay đổi để UI hiển thị đúng địa chỉ mới.
+            if old and (ip, local_ip) != (old.public_ip, old.local_ip):
+                self._last_nat_check = None
             if not self._advertised:
                 self.my_ip = local_ip
             engines = [task["engine"] for task in self._tasks.values() if task.get("engine") is not None]
@@ -873,10 +958,143 @@ class P2PClient:
                  "connected": bool(channels.get(t) and channels[t].is_connected)}
                 for t in self.trackers]
 
+    def set_upload_rate_limit(self, limit_bytes_per_sec: Optional[float]) -> None:
+        """Cập nhật giới hạn tốc độ upload ngay lập tức mà không cần khởi động lại client.
+
+        Args:
+            limit_bytes_per_sec: Giới hạn mới tính theo byte/giây, hoặc ``None`` để bỏ giới hạn.
+
+        Returns:
+            None.
+
+        Raises:
+            ValueError: Nếu ``limit_bytes_per_sec`` không phải ``None`` và ``<= 0``.
+        """
+        if limit_bytes_per_sec is not None and limit_bytes_per_sec <= 0:
+            raise ValueError("limit_bytes_per_sec phải lớn hơn 0 hoặc None")
+        value = float(limit_bytes_per_sec) if limit_bytes_per_sec is not None else None
+        self.upload_rate_limit = value
+        self.node.upload_rate_limit = value
+
+    def check_nat(self, timeout: float = 2.0) -> NATInfo:
+        """Chạy kiểm tra NAT đầy đủ (RFC 3489) trên cổng tạm và cập nhật thông tin NAT an toàn.
+
+        Dùng ``local_port=0`` để không đụng cổng UDP mà ``HolePunchManager`` đang giữ:
+        - Không ghi đè ``self.nat_info`` đang tốt bằng kết quả lỗi tạm thời (``BLOCKED``/``UNKNOWN``).
+        - Khi cùng ``public_ip`` và đo được loại NAT cụ thể, cập nhật ``nat_type`` tại chỗ để giữ
+          nguyên ``public_port`` đang hoạt động và không kích hoạt reset mạng giả ở ``TransferEngine``.
+        - Khi chưa có ``self.nat_info`` hoặc ``public_ip`` đã đổi, chỉ lưu kết quả hiển thị vào
+          ``self._last_nat_check`` (không ghép IP mới với cổng cũ hay gán ``public_port=0`` cho engine).
+
+        Args:
+            timeout: Thời gian chờ mỗi yêu cầu STUN (giây).
+
+        Returns:
+            Đối tượng ``NATInfo`` phù hợp nhất để hiển thị lên giao diện.
+        """
+        detected = STUNClient(local_port=0, timeout=timeout).get_nat_info()
+        transient = detected.nat_type in (NATType.BLOCKED, NATType.UNKNOWN)
+        with self._lock:
+            old = self.nat_info
+            # Luôn lưu lại kết quả vừa đo (ẩn cổng tạm bằng 0) để hiển thị khi chưa có socket UDP.
+            display = NATInfo(
+                public_ip=detected.public_ip,
+                public_port=0,
+                local_ip=detected.local_ip,
+                local_port=self.listen_port,
+                nat_type=detected.nat_type,
+            )
+            if old is not None and not transient and (not detected.public_ip or detected.public_ip == old.public_ip):
+                # Cập nhật tại chỗ để giữ nguyên public_port đang hoạt động và cùng tham chiếu nat_info.
+                old.nat_type = detected.nat_type
+                self._last_nat_check = NATInfo(
+                    public_ip=old.public_ip,
+                    public_port=old.public_port,
+                    local_ip=old.local_ip,
+                    local_port=old.local_port,
+                    nat_type=detected.nat_type,
+                )
+                return self._last_nat_check
+            if old is None or not transient:
+                self._last_nat_check = display
+            # Nếu old đang tốt mà STUN lần này lỗi/không rõ, giữ nguyên old và trả kết quả vừa đo cho UI.
+            return display
+
+    def verify_task_integrity(self, info_hash: str) -> Dict:
+        """Kiểm tra toàn vẹn SHA-256 trên đĩa cho một file hoặc thư mục trong danh sách.
+
+        Đọc mỗi mảnh đúng một lần theo chế độ chỉ đọc (không giữ ``self._lock`` khi I/O đĩa).
+        Phân biệt rõ mảnh chưa tải (``missing_count``) với mảnh đã đánh dấu có nhưng bị hỏng trên đĩa
+        (``corrupted_count``) để không báo nhầm "dữ liệu hỏng" với file đang tạm dừng tải dở.
+
+        Args:
+            info_hash: Mã định danh 64 ký tự hex của nhiệm vụ cần kiểm tra.
+
+        Returns:
+            Từ điển kết quả gồm ``info_hash``, ``name``, ``is_folder``, ``num_pieces``,
+            ``verified_pieces``, ``missing_count``, ``corrupted_pieces``, ``corrupted_count``,
+            ``intact`` và ``file_sha256`` (chỉ tính cho file đơn khi toàn vẹn 100%).
+
+        Raises:
+            KeyError: Nếu ``info_hash`` không có trong danh sách nhiệm vụ.
+        """
+        with self._lock:
+            task = self._tasks.get(info_hash)
+            if task is None:
+                raise KeyError("Không tìm thấy file trong danh sách.")
+            pm: PieceManager = task["pm"]
+            name = task["name"]
+
+        expected_have = pm.get_bitfield()
+        verified = 0
+        missing_count = 0
+        corrupted: List[int] = []
+        corrupted_count = 0
+        whole_hash = hashlib.sha256() if not pm.is_multi_file else None
+        all_bytes_read = True
+
+        for idx in range(pm.num_pieces):
+            data = pm._read_raw_piece(idx)
+            if data is not None and pm._hash_matches(idx, data):
+                verified += 1
+                if whole_hash is not None:
+                    whole_hash.update(data)
+            elif not expected_have[idx]:
+                # Mảnh chưa tải xong không phải dữ liệu hỏng.
+                missing_count += 1
+                all_bytes_read = False
+            else:
+                all_bytes_read = False
+                corrupted_count += 1
+                if len(corrupted) < 20:
+                    corrupted.append(idx)
+
+        intact = corrupted_count == 0 and missing_count == 0 and verified == pm.num_pieces
+        file_sha256 = whole_hash.hexdigest() if (whole_hash is not None and intact and all_bytes_read) else None
+        return {
+            "info_hash": info_hash,
+            "name": name,
+            "is_folder": pm.is_multi_file,
+            "num_pieces": pm.num_pieces,
+            "verified_pieces": verified,
+            "missing_count": missing_count,
+            "corrupted_pieces": corrupted,
+            "corrupted_count": corrupted_count,
+            "intact": intact,
+            "file_sha256": file_sha256,
+        }
+
     def snapshot(self) -> Dict:
-        """Ảnh chụp đầy đủ trạng thái client cho giao diện (chỉ đọc)."""
+        """Ảnh chụp đầy đủ trạng thái client cho giao diện (chỉ đọc).
+
+        Returns:
+            Từ điển trạng thái gồm thông tin peer, tracker, tốc độ tổng, ``nat`` / ``nat_info``
+            và danh sách ``tasks`` (kèm ``piece_states``).
+        """
         with self._lock:
             tasks = [(h, dict(t)) for h, t in self._tasks.items()]
+            nat_obj = self.nat_info
+            last_check = self._last_nat_check
 
         items = []
         total_down = 0.0
@@ -890,10 +1108,11 @@ class P2PClient:
             else:
                 snap = {"download_rate": 0.0, "peers": [], "eta_seconds": None,
                         "blocked": False, "downloaded_bytes": 0,
-                        "path": None, "encrypted": None}
+                        "path": None, "encrypted": None, "in_flight_pieces": []}
             downloading = task["state"] == STATE_DOWNLOADING
             down_rate = snap["download_rate"] if downloading else 0.0
             total_down += down_rate
+            in_flight_set = set(snap.get("in_flight_pieces", [])) if downloading else set()
             items.append({
                 "info_hash": info_hash,
                 "name": task["name"],
@@ -908,6 +1127,7 @@ class P2PClient:
                 "file_count": pm.file_count,
                 "num_pieces": pm.num_pieces,
                 "have_pieces": pm.completed_pieces_count(),
+                "piece_states": _encode_piece_map(pm.get_bitfield(), in_flight_set),
                 "progress": round(pm.progress_percentage(), 1),
                 "downloaded_bytes": snap.get("downloaded_bytes", 0),
                 "download_rate": down_rate,
@@ -929,6 +1149,20 @@ class P2PClient:
         elif any(flag is False for flag in tracker_flags):
             tracker_ok = False
 
+        # Ưu tiên hiển thị kết quả đo NAT mới hơn nếu đã đổi IP hoặc lúc đầu chưa có STUN.
+        display_nat = nat_obj
+        if last_check is not None and (
+            nat_obj is None
+            or (last_check.public_ip and last_check.public_ip != nat_obj.public_ip)
+        ):
+            display_nat = last_check
+
+        nat_text = None
+        if display_nat:
+            endpoint = (f"{display_nat.public_ip}:{display_nat.public_port}"
+                        if display_nat.public_port else (display_nat.public_ip or "không rõ IP"))
+            nat_text = f"{endpoint} ({display_nat.nat_type})"
+
         return {
             "peer_id": self.peer_id,
             "ip": self.my_ip,
@@ -938,7 +1172,7 @@ class P2PClient:
             "tracker_ok": tracker_ok,
             "download_rate": total_down,
             "upload_rate": self.node.upload_meter.rate(),
-            "nat": (f"{self.nat_info.public_ip}:{self.nat_info.public_port} ({self.nat_info.nat_type})"
-                    if self.nat_info else None),
+            "nat": nat_text,
+            "nat_info": _format_nat_detail(display_nat),
             "tasks": items,
         }

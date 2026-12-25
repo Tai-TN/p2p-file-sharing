@@ -356,9 +356,19 @@ class PeerNode:
                     if piece_idx is not None:
                         data = pm.read_piece(piece_idx)
                         if data:
-                            if self.upload_rate_limit:
+                            # Ngủ theo từng lát ngắn (tối đa 0.1s) để phản hồi ngay khi đổi giới hạn
+                            # hoặc dừng PeerNode, đồng thời không giữ _upload_lock quá lâu.
+                            remaining = float(len(data))
+                            while remaining > 0 and self.is_running:
+                                limit = self.upload_rate_limit
+                                if not limit or limit <= 0:
+                                    break
+                                chunk = min(remaining, max(1.0, limit * 0.1))
                                 with self._upload_lock:
-                                    time.sleep(len(data) / self.upload_rate_limit)
+                                    time.sleep(chunk / limit)
+                                remaining -= chunk
+                            if not self.is_running:
+                                break
                             # Chỉ tính đóng góp sau khi sendall thành công; không
                             # tính request hoặc piece đọc lỗi là upload hợp lệ.
                             if self._send(conn, create_piece_msg(piece_idx, data)):

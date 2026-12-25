@@ -6,6 +6,7 @@ import time
 from typing import Any, Dict, Optional
 
 from app.log_buffer import LogBuffer
+from tracker.stats import collect_stats
 from tracker.tracker_server import TrackerServer
 
 
@@ -74,6 +75,15 @@ class TrackerApi:
     # ── Trạng thái ────────────────────────────────────────────────────── #
 
     def get_state(self, last_log_id: int = 0) -> Dict[str, Any]:
+        """Thu thập trạng thái tổng hợp của Tracker (swarm, blocklist, stats NAT/Signal/Relay, log).
+
+        Args:
+            last_log_id: Mã dòng log cuối giao diện đã nhận để chỉ lấy phần log mới.
+
+        Returns:
+            Từ điển trạng thái gửi cho giao diện Tracker Admin; giữ nguyên khóa ``state``
+            và bổ sung khóa ``stats`` từ ``tracker.stats.collect_stats``.
+        """
         running = self._server.is_running
         start_time = self._server.start_time
         return {
@@ -83,6 +93,7 @@ class TrackerApi:
             "uptime": (time.time() - start_time) if running and start_time else 0,
             "error": self._error,
             "state": self._server.state.snapshot(),
+            "stats": collect_stats(self._server),
             "logs": self._log.since(int(last_log_id or 0)),
         }
 

@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from app.config import AppConfig
 from app.log_buffer import LogBuffer
-from peer.client import P2PClient, STATE_PAUSED, check_tracker
+from peer.client import P2PClient, STATE_PAUSED, _format_nat_detail, check_tracker
 from storage.metainfo import collect_files, load_metainfo, path_total_size
 from storage.safe_path import UnsafeMetaError
 from peer.tracker_pool import format_tracker, parse_tracker_list
@@ -60,6 +60,7 @@ class PeerApi:
         self._tracker_ok: Optional[bool] = None
         self._last_saved_tasks = ""
         self._closing = False
+        self._nat_checking = False
 
         self._client = P2PClient(
             peer_id=config["peer_name"],
@@ -71,8 +72,18 @@ class PeerApi:
             optimistic_slots=config["optimistic_slots"],
             choking_interval=float(config["choking_interval"]),
             max_workers=config["max_workers"],
+            upload_rate_limit=self._upload_limit_bytes(),
             encrypt=config["encrypt"],
         )
+
+    def _upload_limit_bytes(self) -> Optional[float]:
+        """Quy đổi ``upload_limit_kbps`` trong cấu hình sang byte/giây cho ``PeerNode``.
+
+        Returns:
+            Số byte/giây nếu ``upload_limit_kbps > 0``, ngược lại ``None`` (không giới hạn).
+        """
+        kbps = int(self._cfg["upload_limit_kbps"] or 0)
+        return kbps * 1024.0 if kbps > 0 else None
 
     # ── Vòng đời ──────────────────────────────────────────────────────── #
 
@@ -342,13 +353,66 @@ class PeerApi:
     # ── Cài đặt ───────────────────────────────────────────────────────── #
 
     def save_settings(self, values: Dict[str, Any]) -> Dict[str, Any]:
+        """Lưu cấu hình mới từ giao diện và áp dụng ngay các mục không cần khởi động lại.
+
+        Args:
+            values: Từ điển giá trị cài đặt từ form giao diện.
+
+        Returns:
+            Kết quả chuẩn ``{"ok": True, "needs_restart": bool}`` hoặc thông báo lỗi.
+        """
         try:
             needs_restart = self._cfg.update(values or {})
         except ValueError as e:
             return _err(str(e))
+        # Cập nhật giới hạn upload ngay lập tức trên PeerNode đang chạy.
+        self._client.set_upload_rate_limit(self._upload_limit_bytes())
         if needs_restart:
             self._needs_restart = True
         return _ok(needs_restart=self._needs_restart)
+
+    def check_nat(self) -> Dict[str, Any]:
+        """Kiểm tra loại NAT và Public IP qua STUN (RFC 3489) theo yêu cầu người dùng.
+
+        Returns:
+            Từ điển ``{"ok": True, "nat": str, "nat_info": dict}`` nếu kiểm tra xong,
+            hoặc ``{"ok": False, "error": str}`` nếu đang kiểm tra hoặc có lỗi mạng.
+        """
+        with self._lock:
+            if self._nat_checking:
+                return _err("Đang kiểm tra NAT, vui lòng đợi xong.")
+            self._nat_checking = True
+        try:
+            info = self._client.check_nat()
+            detail = _format_nat_detail(info)
+            endpoint = f"{info.public_ip}:{info.public_port}" if info.public_port else (info.public_ip or "không rõ IP")
+            nat_text = f"{endpoint} ({info.nat_type})"
+            print(f"[App] Kiểm tra NAT xong: {nat_text}")
+            return _ok(nat=nat_text, nat_info=detail)
+        except Exception as e:
+            return _err(f"Kiểm tra NAT thất bại: {e}")
+        finally:
+            with self._lock:
+                self._nat_checking = False
+
+    def verify_integrity(self, info_hash: str) -> Dict[str, Any]:
+        """Xác minh SHA-256 trên đĩa cho nhiệm vụ ``info_hash`` theo yêu cầu từ giao diện.
+
+        Args:
+            info_hash: Mã băm định danh nhiệm vụ cần kiểm tra.
+
+        Returns:
+            Kết quả chi tiết gồm số mảnh hợp lệ, mảnh hỏng và SHA-256 toàn file (nếu là file đơn).
+        """
+        if not isinstance(info_hash, str) or not info_hash:
+            return _err("Mã file không hợp lệ.")
+        try:
+            result = self._client.verify_task_integrity(info_hash)
+            return _ok(**result)
+        except KeyError as e:
+            return _err(str(e).strip("'"))
+        except Exception as e:
+            return _err(f"Không kiểm tra được SHA-256: {e}")
 
     def test_tracker(self, host: str, port: Any) -> Dict[str, Any]:
         try:
@@ -381,3 +445,49 @@ class PeerApi:
     def clear_logs(self) -> Dict[str, Any]:
         self._log.clear()
         return _ok()
+
+    def export_logs(self, dest_path: str = "") -> Dict[str, Any]:
+        """Xuất toàn bộ nhật ký hiện có trong bộ đệm ra file ``.log`` (UTF-8).
+
+        Args:
+            dest_path: Đường dẫn đích tùy chọn; nếu rỗng sẽ mở hộp thoại Lưu (khi có cửa sổ)
+                hoặc tự ghi vào ``<data_dir>/logs/``.
+
+        Returns:
+            ``{"ok": True, "path": str, "count": int}``, ``{"ok": True, "cancelled": True}``
+            nếu người dùng hủy hộp thoại, hoặc ``{"ok": False, "error": str}``.
+        """
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        default_name = f"p2p-log-{stamp}.log"
+        target_path = ""
+        try:
+            if dest_path:
+                target_path = os.path.abspath(str(dest_path))
+            elif self._window is not None and webview is not None:
+                result = self._window.create_file_dialog(
+                    webview.FileDialog.SAVE,
+                    directory=self._cfg.data_dir,
+                    save_filename=default_name,
+                    file_types=("File nhật ký (*.log)", "Tất cả (*.*)"),
+                )
+                chosen = result[0] if isinstance(result, (list, tuple)) and result else result
+                if not chosen:
+                    return _ok(cancelled=True)
+                target_path = os.path.abspath(str(chosen))
+            else:
+                target_path = os.path.join(self._cfg.data_dir, "logs", default_name)
+        except Exception as e:
+            return _err(f"Không mở được hộp thoại lưu nhật ký: {e}")
+
+        lines = self._log.since(0)
+        try:
+            parent = os.path.dirname(target_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(target_path, "w", encoding="utf-8") as f:
+                for entry in lines:
+                    ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(entry["time"]))
+                    f.write(f"[{ts}] [{entry['level']}] {entry['text']}\n")
+            return _ok(path=target_path, count=len(lines))
+        except OSError as e:
+            return _err(f"Không xuất được file nhật ký: {e}")

@@ -29,6 +29,15 @@
       <div class="stat"><div class="k">Peer bị báo lỗi</div><div class="v big" id="m-reported">0</div></div>
     </div>
 
+    <div class="stats mt">
+      <div class="stat"><div class="k">Signal Channel</div><div class="v big" id="m-signal">0</div></div>
+      <div class="stat"><div class="k">Phiên Relay</div><div class="v big" id="m-relay-sessions">0 / 0</div></div>
+      <div class="stat"><div class="k">Tốc độ Relay</div><div class="v big" id="m-relay-rate">0 B/s</div></div>
+      <div class="stat"><div class="k">Tổng dữ liệu Relay</div><div class="v big" id="m-relay-bytes">0 B</div></div>
+    </div>
+
+    <div id="chart-relay" class="card chart mt"></div>
+
     <div class="admin-grid">
       <section class="panel">
         <div class="panel-head"><h3>Swarm (theo file)</h3></div>
@@ -39,6 +48,14 @@
         <div class="panel-body" id="peer-list"></div>
       </section>
     </div>
+
+    <section class="panel mt">
+      <div class="panel-head">
+        <h3>Phiên Relay đang chạy</h3>
+        <span class="tiny sec" id="relay-summary"></span>
+      </div>
+      <div class="panel-body" id="relay-list"></div>
+    </section>
 
     <div class="admin-grid">
       <section class="panel">
@@ -53,6 +70,7 @@
   </main>
 </div>
 <script src="common.js"></script>
+<script src="chart.js"></script>
 <script src="tracker.js"></script>
 </body>
 </html>

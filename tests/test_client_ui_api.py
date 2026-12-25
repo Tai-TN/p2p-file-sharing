@@ -216,6 +216,72 @@ class ClientUiApiTest(unittest.TestCase):
         self.assertEqual((saved["num_pieces"], saved["bitfield_hex"]), (5, "c0"))
         self.assertEqual(client.preview_meta(meta_path, dl_dir)["resume_progress"], 40.0)
 
+    def test_snapshot_exposes_piece_states_and_nat_detail(self):
+        from nat.stun_client import NATInfo, NATType
+        from peer.client import _encode_piece_map
+
+        # Mã hóa chính xác 1:1 khi số mảnh <= 200
+        self.assertEqual(_encode_piece_map([True, False, False, True, False], {2}), "10210")
+        # Gộp ô khi số mảnh > 200 (giới hạn 200 ô, trạng thái "3" = một phần)
+        big_bf = [True] * 200 + [False] * 200
+        big_bf[199] = False
+        encoded = _encode_piece_map(big_bf, {250}, max_cells=200)
+        self.assertEqual(len(encoded), 200)
+        self.assertEqual(encoded[0], "1")
+        self.assertEqual(encoded[99], "3")   # ô chứa mảnh 198 (True) và 199 (False)
+        self.assertEqual(encoded[125], "2")  # ô chứa mảnh 250 (in-flight)
+        self.assertEqual(encoded[199], "0")
+
+        seeder = self._client("peer_map")
+        seeder.nat_info = NATInfo("116.110.1.9", 6881, "192.168.1.9", 6881, NATType.FULL_CONE)
+        meta_path = os.path.join(self.tmp, "meta", "map.meta.json")
+        seeder.share_file(self.source, meta_path)
+        snap = seeder.snapshot()
+        self.assertEqual(snap["nat_info"]["public_ip"], "116.110.1.9")
+        self.assertEqual(snap["nat_info"]["nat_type"], "full_cone")
+        self.assertTrue(snap["nat_info"]["can_hole_punch"])
+        self.assertEqual(snap["tasks"][0]["piece_states"], "11111")
+
+    def test_seeder_to_leecher_with_upload_rate_limit_matches_sha256(self):
+        import hashlib
+
+        # Kiểm tra truyền thật seeder → leecher khi bật giới hạn upload (512 KB/s) và so SHA-256 file nhận.
+        seeder = P2PClient(
+            peer_id="peer_seed_cap",
+            listen_port=free_port(),
+            tracker_host="127.0.0.1",
+            tracker_port=self.tracker_port,
+            transport="tcp",
+            upload_rate_limit=512 * 1024.0,
+        )
+        seeder.my_ip = "127.0.0.1"
+        seeder.start()
+        self.clients.append(seeder)
+
+        src = os.path.join(self.tmp, "src", "capped.bin")
+        with open(src, "wb") as f:
+            f.write(os.urandom(256 * 1024 + 4096))  # 2 mảnh (~260 KiB)
+        meta_path = os.path.join(self.tmp, "meta", "capped.bin.meta.json")
+        seeder.share_file(src, meta_path)
+
+        leecher = P2PClient(
+            peer_id="peer_leech_cap",
+            listen_port=free_port(),
+            tracker_host="127.0.0.1",
+            tracker_port=self.tracker_port,
+            transport="tcp",
+        )
+        leecher.my_ip = "127.0.0.1"
+        leecher.start()
+        self.clients.append(leecher)
+
+        dl_dir = os.path.join(self.tmp, "dl_cap")
+        leecher.download_file(meta_path, dl_dir)
+        self.assertTrue(wait_until(lambda: leecher.snapshot()["tasks"][0]["state"] == STATE_SEEDING, timeout=15.0))
+
+        with open(src, "rb") as f1, open(os.path.join(dl_dir, "capped.bin"), "rb") as f2:
+            self.assertEqual(hashlib.sha256(f1.read()).hexdigest(), hashlib.sha256(f2.read()).hexdigest())
+
 
 if __name__ == "__main__":
     unittest.main()

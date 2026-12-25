@@ -11,6 +11,8 @@ const ui = {
   previewDir: "",
   previewLoading: false,
   settingsDirty: false,
+  natChecking: false,
+  verifyResults: {},     // info_hash -> kết quả kiểm tra SHA-256 trên đĩa
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -71,6 +73,40 @@ function render() {
   if (ui.view === "share") renderJobs(st);
 }
 
+const NAT_SHORT = {
+  open: ["Open", "green"],
+  full_cone: ["Full Cone", "green"],
+  restricted_cone: ["Restricted Cone", "green"],
+  port_restricted_cone: ["Port-Restricted", "green"],
+  symmetric: ["Symmetric", "red"],
+  blocked: ["UDP bị chặn", "red"],
+  unknown: ["Chưa rõ NAT", "gray"],
+};
+
+function renderNat(c) {
+  const pill = $("#nat-pill");
+  const detailEl = $("#s-nat-display");
+  const natInfo = c && c.nat_info;
+  if (!natInfo) {
+    pill.className = "pill gray nat-pill";
+    pill.textContent = "NAT: Chưa có STUN";
+    pill.title = "Bấm \"Kiểm tra NAT\" để đo Public IP và loại NAT qua STUN";
+    if (detailEl) detailEl.textContent = "Chưa có dữ liệu STUN";
+  } else {
+    const [shortLabel, color] = NAT_SHORT[natInfo.nat_type] || [natInfo.nat_type, "gray"];
+    const ep = natInfo.public_ip
+      ? (natInfo.public_port ? `${natInfo.public_ip}:${natInfo.public_port}` : natInfo.public_ip)
+      : "—";
+    pill.className = `pill ${color} nat-pill`;
+    pill.textContent = `${ep} · ${shortLabel}`;
+    pill.title = c.nat || `${ep} (${natInfo.nat_label})`;
+    if (detailEl) detailEl.textContent = c.nat || `${ep} (${natInfo.nat_label})`;
+  }
+  document.querySelectorAll('[data-act="check-nat"]').forEach((btn) => {
+    btn.disabled = ui.natChecking || !c;
+  });
+}
+
 function renderHeader(st) {
   const dot = $("#tracker-dot");
   const text = $("#status-text");
@@ -78,8 +114,10 @@ function renderHeader(st) {
   if (!c) {
     dot.className = "dot bad";
     text.textContent = "Chưa khởi động được";
+    renderNat(null);
     return;
   }
+  renderNat(c);
   const where = `· ${c.peer_id} · cổng ${c.port}`;
   // Có tracker dự phòng: hiện "1/2 tracker", di chuột vào xem từng tracker.
   const ts = c.trackers || [];
@@ -159,6 +197,10 @@ function renderFiles(st) {
   }
 
   if (!tasks.some((t) => t.info_hash === ui.selected)) ui.selected = tasks[0].info_hash;
+  // Xóa kết quả SHA-256 cũ khi file chuyển sang đang tải để tránh hiện thông tin lỗi thời.
+  for (const task of tasks) {
+    if (task.state === "downloading") delete ui.verifyResults[task.info_hash];
+  }
 
   setHtml(list, `<div class="table">
     <div class="tr head files-grid"><span>Tên file</span><span>Trạng thái</span><span>Tiến độ</span><span>Tốc độ</span></div>
@@ -200,7 +242,11 @@ function renderCharts(st) {
 
 function renderDetail(t) {
   const dir = t.file_path ? t.file_path.replace(/[\\/][^\\/]*$/, "") : "";
-  const commonBtns = `
+  const vr = ui.verifyResults[t.info_hash];
+  const verifyBtn = t.state !== "downloading"
+    ? `<button class="btn sm" data-act="verify" data-hash="${esc(t.info_hash)}" ${vr?.loading ? "disabled" : ""}>${icon("shield")}${vr?.loading ? "Đang kiểm tra…" : "Kiểm tra SHA-256"}</button>`
+    : "";
+  const commonBtns = `${verifyBtn}
     <button class="btn sm" data-act="open" data-path="${esc(t.file_path)}">${icon("folder")}Mở thư mục</button>
     <button class="btn sm icon danger" data-act="remove" data-hash="${t.info_hash}" title="Gỡ khỏi danh sách" aria-label="Gỡ khỏi danh sách">${icon("trash")}</button>`;
 
@@ -263,6 +309,10 @@ function renderDetail(t) {
     body = `<div class="notice red mt">${icon("ban")}<span>Tracker đã chặn peer này. Liên hệ người quản trị tracker.</span></div>` + body;
   }
 
+  // Bản đồ mảnh (Bitfield Heatmap) và kết quả xác minh SHA-256 (nếu đã bấm kiểm tra).
+  const pieceMapHtml = renderPieceMap(t);
+  const verifyHtml = renderVerifyBox(t);
+
   if (t.upload_peers.length && t.state !== "paused") {
     const CHOKE = { unchoked: ["Unchoke", "green"], optimistic: ["Optimistic", "amber"], choked: ["Choke", "gray"], udp: ["UDP", "blue"] };
     body += peerTable(t.state === "seeding" ? `Peer đang tải từ bạn (${t.upload_peers.length})` : `Peer đang tải từ bạn (${t.upload_peers.length})`,
@@ -284,8 +334,72 @@ function renderDetail(t) {
   return `<div class="card">
     <div class="card-head"><div class="card-title">${title}</div><div class="row-flex">${buttons}</div></div>
     <div class="stats">${stats.map(([k, v, tip]) => `<div class="stat"><div class="k">${k}</div><div class="v" ${tip ? `title="${esc(tip)}"` : ""}>${esc(v)}</div></div>`).join("")}</div>
+    ${pieceMapHtml}
+    ${verifyHtml}
     ${body}
   </div>`;
+}
+
+function renderPieceMap(t) {
+  const states = t.piece_states || "";
+  if (!states || !t.num_pieces) return "";
+  const total = t.num_pieces;
+  const cells = states.length;
+  const hasPartial = states.includes("3");
+  const LABELS = { "0": "Còn thiếu", "1": "Đã có", "2": "Đang tải", "3": "Có một phần" };
+  let items = "";
+  for (let i = 0; i < cells; i++) {
+    const ch = states[i];
+    const start = Math.floor((i * total) / cells);
+    const end = Math.floor(((i + 1) * total) / cells) - 1;
+    const range = start === end ? `Mảnh #${start}` : `Mảnh #${start}–#${end}`;
+    items += `<i class="pm-${ch}" title="${range}: ${LABELS[ch] || ""}"></i>`;
+  }
+  return `<div class="piece-map-wrap mt">
+    <div class="row-flex" style="justify-content:space-between;flex-wrap:wrap">
+      <span class="small sec">Bản đồ mảnh (${t.have_pieces}/${t.num_pieces})${cells < total ? ` · gộp ${cells} ô` : ""}</span>
+      <span class="piece-legend tiny sec">
+        <span><i class="pm-1"></i>Đã có</span>
+        <span><i class="pm-2"></i>Đang tải</span>
+        ${hasPartial ? `<span><i class="pm-3"></i>Một phần</span>` : ""}
+        <span><i class="pm-0"></i>Thiếu</span>
+      </span>
+    </div>
+    <div class="piece-map" role="img" aria-label="Bản đồ mảnh: đã có ${t.have_pieces} trên ${t.num_pieces} mảnh">${items}</div>
+  </div>`;
+}
+
+function renderVerifyBox(t) {
+  const vr = ui.verifyResults[t.info_hash];
+  if (!vr) return "";
+  if (vr.loading) {
+    return `<div class="notice blue mt">${icon("shield")}<span>Đang đọc đĩa và kiểm tra SHA-256 từng mảnh…</span></div>`;
+  }
+  if (!vr.ok) {
+    return `<div class="notice red mt">${icon("alert")}<span>${esc(vr.error || "Kiểm tra SHA-256 thất bại.")}</span></div>`;
+  }
+  const digest = vr.file_sha256 || vr.info_hash;
+  const digestLabel = vr.file_sha256 ? "SHA-256 tệp" : "Info-hash thư mục";
+  if (vr.intact) {
+    return `<div class="notice green mt" style="align-items:center;flex-wrap:wrap">
+      ${icon("check")}
+      <div class="grow" style="min-width:200px">
+        <div><strong>Toàn vẹn:</strong> ${vr.verified_pieces}/${vr.num_pieces} mảnh khớp SHA-256.</div>
+        <div class="mono tiny verify-hash" title="${esc(digest)}">${digestLabel}: ${esc(digest)}</div>
+      </div>
+      <button class="btn sm" data-act="copy" data-text="${esc(digest)}">${icon("copy")}Sao chép</button>
+    </div>`;
+  }
+  if ((vr.corrupted_count || 0) === 0 && (vr.missing_count || 0) > 0) {
+    return `<div class="notice amber mt">${icon("info")}
+      <div><strong>Chưa tải đủ:</strong> ${vr.verified_pieces}/${vr.num_pieces} mảnh đã tải đều khớp SHA-256, còn thiếu ${vr.missing_count} mảnh chưa tải.</div></div>`;
+  }
+  const badList = (vr.corrupted_pieces || []).map((i) => `#${i}`).join(", ");
+  const more = vr.corrupted_count > (vr.corrupted_pieces || []).length ? "…" : "";
+  const missNote = vr.missing_count ? ` (và ${vr.missing_count} mảnh chưa tải)` : "";
+  return `<div class="notice red mt">${icon("alert")}
+    <div><strong>Phát hiện dữ liệu hỏng:</strong> ${vr.verified_pieces}/${vr.num_pieces} mảnh khớp SHA-256,
+    lỗi ${vr.corrupted_count} mảnh: ${esc(badList)}${more}${missNote}.</div></div>`;
 }
 
 function peerTable(caption, headers, rows, grid = "peers-grid") {
@@ -324,8 +438,61 @@ async function removeTask(hash) {
   });
   if (!res.ok) return;
   const r = await api("remove", hash, res.checked);
+  if (r.ok) delete ui.verifyResults[hash];
   toast(r.ok ? `Đã gỡ ${t.name}` : r.error, r.ok ? "" : "bad");
   poll_once();
+}
+
+async function checkNat() {
+  if (ui.natChecking) return;
+  ui.natChecking = true;
+  render();
+  toast("Đang kiểm tra NAT qua STUN…", "");
+  try {
+    const r = await api("check_nat");
+    if (r.ok) {
+      toast(`NAT: ${r.nat}`, r.nat_info?.can_hole_punch ? "ok" : "");
+    } else {
+      toast(r.error || "Kiểm tra NAT thất bại", "bad");
+    }
+  } catch (e) {
+    toast(`Kiểm tra NAT thất bại: ${e}`, "bad");
+  } finally {
+    ui.natChecking = false;
+    poll_once();
+  }
+}
+
+async function verifyTask(hash) {
+  if (!hash || ui.verifyResults[hash]?.loading) return;
+  ui.verifyResults[hash] = { loading: true };
+  render();
+  try {
+    const r = await api("verify_integrity", hash);
+    // Chỉ lưu kết quả nếu nhiệm vụ vẫn còn trong danh sách (tránh ghi lại sau khi vừa gỡ).
+    const stillPresent = ui.state?.client?.tasks?.some((x) => x.info_hash === hash);
+    if (!stillPresent) {
+      delete ui.verifyResults[hash];
+      return;
+    }
+    ui.verifyResults[hash] = r;
+    if (r.ok) {
+      if (r.intact) {
+        toast(`Toàn vẹn SHA-256: ${r.verified_pieces}/${r.num_pieces} mảnh`, "ok");
+      } else if ((r.corrupted_count || 0) === 0 && (r.missing_count || 0) > 0) {
+        toast(`Đã xác minh ${r.verified_pieces}/${r.num_pieces} mảnh, còn thiếu ${r.missing_count} mảnh`, "");
+      } else {
+        toast(`Phát hiện ${r.corrupted_count} mảnh lỗi SHA-256`, "bad");
+      }
+    } else {
+      toast(r.error || "Không kiểm tra được SHA-256", "bad");
+    }
+  } catch (e) {
+    if (ui.state?.client?.tasks?.some((x) => x.info_hash === hash)) {
+      ui.verifyResults[hash] = { ok: false, error: String(e) };
+    }
+  }
+  render();
 }
 
 /* ── Chia sẻ file ───────────────────────────── */
@@ -452,6 +619,7 @@ const SETTING_FIELDS = {
   peer_name: "s-peer-name", download_dir: "s-download-dir", meta_dir: "s-meta-dir",
   max_workers: "s-max-workers", regular_slots: "s-regular-slots",
   optimistic_slots: "s-optimistic-slots", choking_interval: "s-choking-interval",
+  upload_limit_kbps: "s-upload-limit",
 };
 
 function loadSettingsForm() {
@@ -592,6 +760,7 @@ document.addEventListener("click", async (e) => {
   const hash = btn.dataset.hash;
 
   if (act === "pause" || act === "resume") {
+    if (act === "resume") delete ui.verifyResults[hash];
     const r = await api(act, hash);
     if (!r.ok) toast(r.error, "bad");
     poll_once();
@@ -601,7 +770,11 @@ document.addEventListener("click", async (e) => {
     const r = await api("open_folder", btn.dataset.path);
     if (!r.ok) toast(r.error, "bad");
   } else if (act === "copy") {
-    toast((await copyText(btn.dataset.text)) ? "Đã sao chép đường dẫn" : "Không sao chép được", "");
+    toast((await copyText(btn.dataset.text)) ? "Đã sao chép" : "Không sao chép được", "");
+  } else if (act === "check-nat") {
+    checkNat();
+  } else if (act === "verify") {
+    verifyTask(hash);
   } else if (act === "restart") {
     const res = await confirmDialog({ title: "Khởi động lại app?", body: "Các file đang tải sẽ được tải tiếp sau khi app mở lại.", okText: "Khởi động lại" });
     if (res.ok) api("restart_app");
@@ -628,6 +801,11 @@ $("#btn-save-settings").addEventListener("click", saveSettings);
 $("#btn-test-tracker").addEventListener("click", testTracker);
 $("#log-search").addEventListener("input", () => renderLogs());
 $("#log-level").addEventListener("change", () => renderLogs());
+$("#btn-export-logs").addEventListener("click", async () => {
+  const r = await api("export_logs");
+  if (!r.ok) toast(r.error || "Không xuất được nhật ký", "bad");
+  else if (!r.cancelled) toast(`Đã xuất ${r.count} dòng nhật ký tới ${r.path}`, "ok");
+});
 $("#btn-clear-logs").addEventListener("click", async () => {
   await api("clear_logs");
   ui.logs = [];

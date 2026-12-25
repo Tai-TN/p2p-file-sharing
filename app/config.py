@@ -5,8 +5,14 @@ import random
 import sys
 from typing import Any, Dict, List
 
+# Địa chỉ tracker cũ đã ngừng hoạt động; tự chuyển sang IP mặc định mới khi nạp config cũ.
+LEGACY_TRACKER_HOSTS = {"32.236.238.77"}
+# shortcut: mức sàn 128 KB/s đảm bảo 1 mảnh 1 MiB gửi trong 8s (< timeout đọc 15s ở chế độ auto);
+# nếu muốn giới hạn thấp hơn hoặc chia nhiều peer cùng lúc, cần chuyển sang gửi frame theo lát nhỏ.
+MIN_UPLOAD_LIMIT_KBPS = 128
+
 DEFAULTS: Dict[str, Any] = {
-    "tracker_host": "32.236.238.77",
+    "tracker_host": "54.206.125.121",
     "tracker_port": 8000,
     "backup_trackers": "",    # Tracker dự phòng "host:port, host:port"; rỗng = không có
     "listen_port": 6881,
@@ -18,6 +24,7 @@ DEFAULTS: Dict[str, Any] = {
     "regular_slots": 2,
     "optimistic_slots": 1,
     "choking_interval": 20,
+    "upload_limit_kbps": 0,   # 0 = không giới hạn (KB/s); áp dụng ngay cho TCP/Relay
     "auto_resume": True,
     "encrypt": True,          # False: gửi không mã hóa khi nối thẳng tới máy cũng tắt
 }
@@ -38,6 +45,7 @@ LABELS = {
     "regular_slots": "Slot upload thường",
     "optimistic_slots": "Slot optimistic",
     "choking_interval": "Chu kỳ xét lại",
+    "upload_limit_kbps": "Giới hạn tốc độ upload (KB/s)",
 }
 
 INT_RANGES = {
@@ -47,6 +55,7 @@ INT_RANGES = {
     "regular_slots": (0, 10),
     "optimistic_slots": (0, 5),
     "choking_interval": (5, 300),
+    "upload_limit_kbps": (0, 1_000_000),
 }
 
 
@@ -67,6 +76,9 @@ class AppConfig:
         self.load()
 
         changed = False
+        if self.values["tracker_host"] in LEGACY_TRACKER_HOSTS:
+            self.values["tracker_host"] = DEFAULTS["tracker_host"]
+            changed = True
         if not self.values["peer_name"]:
             self.values["peer_name"] = f"peer_{random.randint(1000, 9999)}"
             changed = True
@@ -111,6 +123,10 @@ class AppConfig:
                 lo, hi = INT_RANGES[key]
                 if not lo <= num <= hi:
                     raise ValueError(f"{label} phải nằm trong khoảng {lo}–{hi}.")
+                if key == "upload_limit_kbps" and 0 < num < MIN_UPLOAD_LIMIT_KBPS:
+                    raise ValueError(
+                        f"{label} phải là 0 (không giới hạn) hoặc từ {MIN_UPLOAD_LIMIT_KBPS}–{hi}."
+                    )
                 clean[key] = num
             elif key in ("auto_resume", "encrypt"):
                 clean[key] = bool(value)

@@ -36,8 +36,11 @@ function niceScale(value) {
 }
 
 class SpeedChart {
-  constructor(root) {
+  constructor(root, options = {}) {
     this.root = root;
+    this.single = Boolean(options.single);
+    this.downLabel = options.downLabel || "Tải";
+    this.upLabel = options.upLabel || "Upload";
     this.points = [];
     this.now = 0;
     this.hoverX = null;
@@ -45,8 +48,8 @@ class SpeedChart {
       <div class="card-head">
         <div class="card-title"><span class="chart-title"></span></div>
         <div class="chart-legend small sec">
-          <span><i class="line-key down"></i>Tải <b class="chart-down"></b></span>
-          <span><i class="line-key up"></i>Upload <b class="chart-up"></b></span>
+          <span><i class="line-key down"></i>${esc(this.downLabel)} <b class="chart-down"></b></span>
+          ${this.single ? "" : `<span><i class="line-key up"></i>${esc(this.upLabel)} <b class="chart-up"></b></span>`}
         </div>
       </div>
       <div class="chart-plot"><canvas role="img"></canvas><div class="chart-tip hidden"></div></div>`;
@@ -64,9 +67,11 @@ class SpeedChart {
     titleEl.textContent = title;
     titleEl.title = title;
     this.root.querySelector(".chart-down").textContent = fmtRate(last.down);
-    this.root.querySelector(".chart-up").textContent = fmtRate(last.up);
-    this.canvas.setAttribute("aria-label",
-      `${title}, 5 phút gần nhất. Hiện tại tải ${fmtRate(last.down)}, upload ${fmtRate(last.up)}.`);
+    const upEl = this.root.querySelector(".chart-up");
+    if (upEl) upEl.textContent = fmtRate(last.up);
+    this.canvas.setAttribute("aria-label", this.single
+      ? `${title}, 5 phút gần nhất. Hiện tại ${this.downLabel.toLowerCase()} ${fmtRate(last.down)}.`
+      : `${title}, 5 phút gần nhất. Hiện tại ${this.downLabel.toLowerCase()} ${fmtRate(last.down)}, ${this.upLabel.toLowerCase()} ${fmtRate(last.up)}.`);
     this.draw();
   }
 
@@ -82,7 +87,7 @@ class SpeedChart {
     const css = getComputedStyle(this.root);
     const color = (name) => css.getPropertyValue(name).trim();
     const right = width - CHART_PAD.right, bottom = height - CHART_PAD.bottom;
-    const top = niceScale(Math.max(0, ...this.points.map((p) => Math.max(p.down, p.up))));
+    const top = niceScale(Math.max(0, ...this.points.map((p) => (this.single ? p.down : Math.max(p.down, p.up)))));
     const x = (time) => right - ((this.now - time) / CHART_SPAN_MS) * (right - CHART_PAD.left);
     const y = (rate) => bottom - (rate / top) * (bottom - CHART_PAD.top);
 
@@ -116,10 +121,11 @@ class SpeedChart {
     }
 
     // Upload nét đứt, để phân biệt được cả khi không thấy rõ màu.
-    this.drawLine(ctx, x, y, "up", color("--ok-bar"), [6, 4]);
+    if (!this.single) this.drawLine(ctx, x, y, "up", color("--ok-bar"), [6, 4]);
     this.drawLine(ctx, x, y, "down", color("--accent-bar"), []);
     if (hover) {
-      for (const [field, name] of [["up", "--ok-bar"], ["down", "--accent-bar"]]) {
+      const series = this.single ? [["down", "--accent-bar"]] : [["up", "--ok-bar"], ["down", "--accent-bar"]];
+      for (const [field, name] of series) {
         ctx.beginPath();
         ctx.arc(x(hover.time), y(hover[field]), 4, 0, Math.PI * 2);
         ctx.fillStyle = color(name);
@@ -158,8 +164,8 @@ class SpeedChart {
     this.tip.classList.toggle("hidden", !point);
     if (!point) return;
     this.tip.innerHTML = `<div class="tiny">${fmtClock(point.time / 1000)}</div>
-      <div><i class="line-key down"></i>Tải <b>${fmtRate(point.down)}</b></div>
-      <div><i class="line-key up"></i>Upload <b>${fmtRate(point.up)}</b></div>`;
+      <div><i class="line-key down"></i>${esc(this.downLabel)} <b>${fmtRate(point.down)}</b></div>
+      ${this.single ? "" : `<div><i class="line-key up"></i>${esc(this.upLabel)} <b>${fmtRate(point.up)}</b></div>`}`;
     const px = x(point.time);
     const flip = px + 12 + this.tip.offsetWidth > width;
     this.tip.style.left = `${flip ? px - 12 - this.tip.offsetWidth : px + 12}px`;

@@ -12,8 +12,13 @@
   <div class="app">
     <header class="topbar">
       <div class="brand" data-icon="share" data-icon-class="lg"><span>P2P Share</span></div>
-      <div class="status-line"><span class="dot wait" id="tracker-dot"></span><span id="status-text">Đang khởi
-          động…</span></div>
+      <div class="row-flex topbar-right">
+        <div class="status-line"><span class="dot wait" id="tracker-dot"></span><span id="status-text">Đang khởi
+            động…</span></div>
+        <span class="pill gray nat-pill" id="nat-pill" title="Địa chỉ công khai và loại NAT">NAT: —</span>
+        <button class="btn sm" id="btn-check-nat-top" data-act="check-nat" data-icon="globe"
+          title="Kiểm tra loại NAT qua STUN">Kiểm tra NAT</button>
+      </div>
     </header>
 
     <div class="body">
@@ -88,13 +93,20 @@
               <div class="field">
                 <label for="s-tracker-host">Địa chỉ tracker</label>
                 <div class="row-flex">
-                  <input class="input grow" id="s-tracker-host" placeholder="192.168.1.15">
+                  <input class="input grow" id="s-tracker-host" placeholder="54.206.125.121">
                   <input class="input" id="s-tracker-port" style="width:80px" placeholder="8000">
                   <button class="btn sm" id="btn-test-tracker">Kiểm tra</button>
                 </div>
               </div>
               <div class="field"><label></label>
                 <div class="small" id="tracker-test-result"></div>
+              </div>
+              <div class="field">
+                <label>Public IP &amp; Loại NAT</label>
+                <div class="row-flex">
+                  <span class="small mono grow ellipsis" id="s-nat-display">Chưa có dữ liệu STUN</span>
+                  <button class="btn sm" id="btn-check-nat-settings" data-act="check-nat">Kiểm tra NAT</button>
+                </div>
               </div>
               <div class="field">
                 <label for="s-backup-trackers">Tracker dự phòng</label>
@@ -160,6 +172,11 @@
                 <div class="row-flex"><input class="input" id="s-choking-interval" type="number" min="5" max="300"
                     style="width:80px"><span class="hint">mặc định 20</span></div>
               </div>
+              <div class="field">
+                <label for="s-upload-limit">Giới hạn tốc độ upload (KB/s)</label>
+                <div class="row-flex"><input class="input" id="s-upload-limit" type="number" min="0" max="1000000"
+                    style="width:100px"><span class="hint">0 = không giới hạn, hoặc tối thiểu 128 KB/s (áp dụng ngay cho TCP/Relay)</span></div>
+              </div>
             </div>
             <div class="group">
               <h3>Bảo mật</h3>
@@ -197,6 +214,7 @@
                 <option value="WARN">WARN</option>
                 <option value="ERROR">ERROR</option>
               </select>
+              <button class="btn sm" id="btn-export-logs" data-icon="download">Xuất .log</button>
               <button class="btn sm" id="btn-clear-logs" data-icon="trash">Xóa</button>
             </div>
           </div>

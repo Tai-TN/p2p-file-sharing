@@ -1540,7 +1540,8 @@ class TransferEngine:
                     "received": meter.total if meter else 0,
                     "bad_data": info.get("bad_data_count", 0),
                 })
-            in_flight = len(self.in_flight_pieces)
+            in_flight_pieces = sorted(self.in_flight_pieces)
+            in_flight = len(in_flight_pieces)
 
         peers.sort(key=lambda p: (-p["rate"], p["peer_id"]))
         return {
@@ -1555,6 +1556,7 @@ class TransferEngine:
             "eta_seconds": eta,
             "peers": peers,
             "in_flight": in_flight,
+            "in_flight_pieces": in_flight_pieces,
             "running": self.is_running,
             "blocked": self.blocked_by_tracker,
             "tracker_ok": self.tracker_ok,
