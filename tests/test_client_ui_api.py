@@ -4,8 +4,10 @@ import os
 import shutil
 import socket
 import tempfile
+import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from peer.client import P2PClient, STATE_DOWNLOADING, STATE_PAUSED, STATE_SEEDING, check_tracker
 from storage.metainfo import create_metainfo, save_metainfo
@@ -149,6 +151,39 @@ class ClientUiApiTest(unittest.TestCase):
                 with open(os.path.join(dl_dir, "data.bin.progress.json"), "w") as f:
                     json.dump({"info_hash": info_hash, **fields}, f)
                 self.assertEqual(client.preview_meta(meta_path, dl_dir)["resume_progress"], expected)
+
+    def _count_engines_started(self, client, action):
+        """Gọi action từ hai luồng cùng lúc (như bấm đúp nút), đếm số lượt tải thật sự chạy."""
+        started = []
+        barrier = threading.Barrier(2)
+
+        def run():
+            barrier.wait()
+            action()
+
+        with patch.object(client, "_download_worker", lambda _hash, engine: started.append(engine)):
+            threads = [threading.Thread(target=run) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            time.sleep(0.2)
+        return len(started)
+
+    def test_double_click_starts_one_download(self):
+        _, meta_path, dl_dir = self._saved_meta()
+        client = self._client("peer_double")
+        self.assertEqual(
+            self._count_engines_started(client, lambda: client.download_file(meta_path, dl_dir)), 1)
+
+    def test_download_can_be_retried_after_failing_to_start(self):
+        info_hash, meta_path, dl_dir = self._saved_meta()
+        client = self._client("peer_retry")
+        with patch("peer.client.PieceManager", side_effect=OSError("hết dung lượng")):
+            with self.assertRaises(OSError):
+                client.download_file(meta_path, dl_dir)
+        client.download_file(meta_path, dl_dir)
+        self.assertEqual(client.snapshot()["tasks"][0]["info_hash"], info_hash)
 
     def test_paused_download_saves_compact_progress(self):
         _, meta_path, dl_dir = self._saved_meta()

@@ -137,6 +137,7 @@ class P2PClient:
 
         # Bảng nhiệm vụ: { info_hash: task_dict }
         self._tasks: Dict[str, Dict] = {}
+        self._starting_downloads: set[str] = set()  # Đang chuẩn bị tải, chưa vào _tasks
         self._lock = threading.Lock()
         self._punch_active: set[str] = set()
         self._next_punch_signal: Dict[str, float] = {}
@@ -488,29 +489,35 @@ class P2PClient:
 
         # Kiểm tra đã có nhiệm vụ này chưa
         with self._lock:
-            if info_hash in self._tasks:
+            if info_hash in self._tasks or info_hash in self._starting_downloads:
                 print(f"[P2PClient] Nhiệm vụ '{file_name}' đã tồn tại!")
                 return info_hash
+            # Giữ chỗ ngay trong lock: lệnh thứ hai (bấm đúp nút Tải) không tạo thêm lượt tải.
+            self._starting_downloads.add(info_hash)
 
-        os.makedirs(download_dir, exist_ok=True)
-        download_path = os.path.join(download_dir, file_name)
+        try:
+            os.makedirs(download_dir, exist_ok=True)
+            download_path = os.path.join(download_dir, file_name)
 
-        pm = PieceManager(download_path, meta)
+            pm = PieceManager(download_path, meta)
 
-        with self._lock:
-            self._tasks[info_hash] = {
-                "name": file_name,
-                "pm": pm,
-                "engine": None,
-                "type": "Download",
-                "status": "Downloading...",
-                "state": STATE_DOWNLOADING,
-                "meta_path": os.path.abspath(meta_file_path),
-                "file_path": os.path.abspath(download_path),
-            }
-            if start_paused:
-                self._tasks[info_hash]["state"] = STATE_PAUSED
-                self._tasks[info_hash]["status"] = "Tạm dừng"
+            with self._lock:
+                self._tasks[info_hash] = {
+                    "name": file_name,
+                    "pm": pm,
+                    "engine": None,
+                    "type": "Download",
+                    "status": "Downloading...",
+                    "state": STATE_DOWNLOADING,
+                    "meta_path": os.path.abspath(meta_file_path),
+                    "file_path": os.path.abspath(download_path),
+                }
+                if start_paused:
+                    self._tasks[info_hash]["state"] = STATE_PAUSED
+                    self._tasks[info_hash]["status"] = "Tạm dừng"
+        finally:
+            with self._lock:
+                self._starting_downloads.discard(info_hash)
 
         if start_paused:
             return info_hash

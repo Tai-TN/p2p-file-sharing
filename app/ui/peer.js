@@ -400,9 +400,15 @@ function renderPreview() {
   </div>`;
 }
 
-async function startDownload() {
+async function startDownload(btn) {
   if (!ui.preview) return;
-  const r = await api("download", ui.preview.meta_path, ui.previewDir);
+  btn.disabled = true; // Chặn bấm đúp; chỉ mở lại khi không bắt đầu tải được
+  let r;
+  try {
+    r = await api("download", ui.preview.meta_path, ui.previewDir);
+  } finally {
+    btn.disabled = false;
+  }
   if (!r.ok) { toast(r.error, "bad"); return; }
   toast(`Bắt đầu tải ${ui.preview.preview.name}`, "ok");
   ui.selected = r.info_hash;
@@ -577,7 +583,7 @@ document.addEventListener("click", async (e) => {
     ui.preview = null;
     renderPreview();
   } else if (act === "start-download") {
-    startDownload();
+    startDownload(btn);
   }
 });
 
