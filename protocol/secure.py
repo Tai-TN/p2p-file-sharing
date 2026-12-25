@@ -14,8 +14,9 @@ Luồng sử dụng (xem tài liệu thiết kế, mục 4):
 
 Khung tin sau khi mã hóa:
     [4 byte độ dài = n + 16, big-endian] [n byte nội dung đã mã hóa] [16 byte thẻ xác thực]
-  - Nội dung trước khi mã hóa có đúng định dạng của kênh bản rõ: JSON, hoặc PIECE nhị
-    phân [0x01][4 byte piece_index][dữ liệu] (protocol/messages.py, encode_message_body).
+  - Nội dung trước khi mã hóa có đúng định dạng của kênh bản rõ: JSON, PIECE nhị phân
+    [0x01][4 byte piece_index][dữ liệu], hoặc BITFIELD [0x02][4 byte tổng số mảnh]
+    [1 bit/mảnh] (protocol/messages.py, encode_message_body).
   - 4 byte độ dài là dữ liệu liên kết (AAD): sửa độ dài cũng bị phát hiện.
   - Nonce 12 byte = 4 byte 0 + bộ đếm 8 byte của chiều gửi; không gửi kèm.
   - Mỗi chiều dùng một khóa riêng nên không bao giờ trùng cặp (khóa, nonce).

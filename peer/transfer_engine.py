@@ -18,7 +18,8 @@ from protocol.messages import (
     create_announce_msg,
     create_get_peers_msg,
     create_handshake_msg,
-    create_request_msg
+    create_request_msg,
+    pack_bitfield
 )
 from .selection import choose_next_piece
 from .connection import PeerConnection
@@ -641,7 +642,7 @@ class TransferEngine:
         session_failed = False
         try:
             connection.attach_handshaken_socket(sock)
-            if len(connection.bitfield) > self.piece_manager.num_pieces:
+            if not self._has_expected_piece_count(connection):
                 return False
             connection.send_interested()
             connection.set_timeout(15.0)
@@ -1250,7 +1251,7 @@ class TransferEngine:
             on_have=self._on_peer_have,
         )
         try:
-            if connection.connect(timeout=timeout):
+            if connection.connect(timeout=timeout) and self._has_expected_piece_count(connection):
                 self.pex.mark_connected(peer_id)
                 return connection
         except Exception:
@@ -1261,6 +1262,16 @@ class TransferEngine:
         except Exception:
             pass
         return None
+
+    def _has_expected_piece_count(self, connection: PeerConnection) -> bool:
+        """Bitfield nhận từ mạng phải có đúng số mảnh ghi trong metadata."""
+        received = len(connection.bitfield)
+        expected = self.piece_manager.num_pieces
+        if received == expected:
+            return True
+        print(f"[TransferEngine {self.peer_id}] Từ chối Peer {connection.remote_peer_id}: "
+              f"BITFIELD có {received} mảnh, cần {expected}")
+        return False
 
     def _record_bad_data(self, p_id: str, max_strikes: int = MAX_BAD_DATA_STRIKES) -> None:
         """
@@ -1306,7 +1317,8 @@ class TransferEngine:
         try:
             data = {
                 "info_hash": self.info_hash,
-                "bitfield": self.piece_manager.get_bitfield(),
+                "num_pieces": self.piece_manager.num_pieces,
+                "bitfield_hex": pack_bitfield(self.piece_manager.get_bitfield()).hex(),
                 "timestamp": time.time()
             }
             with open(self.progress_file, "w") as f:

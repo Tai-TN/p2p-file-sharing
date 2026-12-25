@@ -6,7 +6,19 @@ from typing import Dict, Any, Callable, List, Optional, Tuple
 
 from storage.safe_path import UnsafeMetaError, check_component, check_files
 
-DEFAULT_PIECE_LENGTH = 512 * 1024  # 512 KB per piece
+from protocol.messages import MAX_PIECES
+
+def choose_piece_length(file_size: int) -> int:
+    """
+    Chọn kích thước mảnh theo dung lượng file để số mảnh không quá nhiều.
+
+    Tối đa 1 MiB để mỗi mảnh luôn lọt giới hạn 2 MiB của một thông điệp TCP/relay.
+    """
+    if file_size <= 256 * 1024 * 1024:
+        return 256 * 1024
+    if file_size <= 1024 * 1024 * 1024:
+        return 512 * 1024
+    return 1024 * 1024
 
 # Tệp hệ thống do Windows/macOS tự sinh, không đưa vào thư mục chia sẻ.
 _SKIP_NAMES = {"desktop.ini", "thumbs.db", ".ds_store"}
@@ -52,7 +64,7 @@ def path_total_size(path: str) -> int:
     return os.path.getsize(path)
 
 
-def create_metainfo(file_path: str, piece_length: int = DEFAULT_PIECE_LENGTH, tracker_url: str = "127.0.0.1:8000",
+def create_metainfo(file_path: str, piece_length: Optional[int] = None, tracker_url: str = "127.0.0.1:8000",
                     on_progress: Optional[Callable[[int, int], None]] = None) -> Dict[str, Any]:
     """
     Chia nhỏ tập tin (hoặc cả thư mục) thành các mảnh và tạo metainfo (tương tự file .torrent).
@@ -60,6 +72,7 @@ def create_metainfo(file_path: str, piece_length: int = DEFAULT_PIECE_LENGTH, tr
     Với thư mục, các tệp được nối lại thành một dãy byte theo thứ tự trong ``files``
     rồi mới cắt mảnh, nên một mảnh có thể nằm vắt qua nhiều tệp (như torrent nhiều
     tệp của BitTorrent v1).
+    piece_length: để None thì tự chọn theo dung lượng file (thư mục: tổng dung lượng các tệp).
     on_progress(done, total): gọi sau mỗi mảnh được băm (dùng cho thanh tiến độ trên giao diện).
     """
     if not os.path.exists(file_path):
@@ -79,7 +92,11 @@ def create_metainfo(file_path: str, piece_length: int = DEFAULT_PIECE_LENGTH, tr
         files_meta = None
 
     file_size = sum(size for _, size in sources)
+    if piece_length is None:
+        piece_length = choose_piece_length(file_size)
     total_pieces = (file_size + piece_length - 1) // piece_length
+    if total_pieces > MAX_PIECES:
+        raise ValueError(f"File quá lớn: cần {total_pieces} mảnh, tối đa {MAX_PIECES} mảnh")
 
     pieces = []
     hasher = hashlib.sha256()

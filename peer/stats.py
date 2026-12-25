@@ -8,10 +8,11 @@ from typing import Deque, Optional, Tuple
 class RateMeter:
     """
     Đếm tổng số byte và tính tốc độ trung bình trong `window` giây gần nhất.
+    Tốc độ cộng theo từng mảnh, nên cửa sổ phải đủ dài để mạng chậm không hiện 0 giữa hai mảnh 1 MiB.
     An toàn đa luồng: nhiều worker có thể cùng gọi add().
     """
 
-    def __init__(self, window: float = 5.0) -> None:
+    def __init__(self, window: float = 10.0) -> None:
         self.window = window
         self.total = 0
         self._samples: Deque[Tuple[float, int]] = deque()

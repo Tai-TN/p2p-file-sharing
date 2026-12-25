@@ -8,6 +8,11 @@ MAX_MESSAGE_BYTES = 2 * 1024 * 1024
 BINARY_PIECE_TAG = 0x01
 # Định dạng frame PIECE nhị phân: [4B msg_len][1B tag=0x01][4B piece_index][raw bytes]
 _BINARY_PIECE_HEADER = struct.Struct(">IBI")
+BINARY_BITFIELD_TAG = 0x02
+# Chặn một frame nhỏ bắt bên nhận dựng danh sách khổng lồ; tương ứng file 1 TiB với mảnh 1 MiB.
+MAX_PIECES = 1024 * 1024
+# Định dạng nội dung BITFIELD: [1B tag=0x02][4B tổng số mảnh][1 bit/mảnh]
+_BINARY_BITFIELD_HEADER = struct.Struct(">BI")
 
 class MessageType(str, Enum):
     AUTH_CHALLENGE = "AUTH_CHALLENGE"
@@ -77,16 +82,41 @@ def enable_tcp_nodelay(sock: socket.socket) -> None:
         pass
 
 
+def pack_bitfield(bits: List[bool]) -> bytes:
+    """Nén danh sách bool thành 1 bit/mảnh; mảnh 0 là bit cao nhất của byte đầu tiên."""
+    packed = bytearray((len(bits) + 7) // 8)
+    for index, owned in enumerate(bits):
+        if owned:
+            packed[index // 8] |= 0b10000000 >> (index % 8)
+    return bytes(packed)
+
+
+def unpack_bitfield(data: bytes, count: int) -> List[bool]:
+    """
+    Giải nén ``count`` mảnh từ dữ liệu do ``pack_bitfield`` tạo ra.
+
+    Raises:
+        ValueError: Nếu số mảnh quá lớn, sai số byte hoặc có bit thừa khác 0.
+    """
+    if count > MAX_PIECES or len(data) != (count + 7) // 8:
+        raise ValueError("Độ dài BITFIELD không hợp lệ")
+    if count % 8 and data[-1] & (0xFF >> (count % 8)):
+        raise ValueError("Bit thừa trong BITFIELD phải bằng 0")
+    return [bool(data[index // 8] & (0b10000000 >> (index % 8))) for index in range(count)]
+
+
 def encode_message_body(payload: Dict[str, Any]) -> bytes:
     """
     Đóng gói nội dung một thông điệp (chưa có 4 byte độ dài).
 
-    PIECE có ``data`` dạng bytes → ``[0x01][4B piece_index][raw bytes]``; các thông điệp
-    khác → JSON UTF-8. Dùng chung cho kênh bản rõ (``send_msg``) và kênh mã hóa
-    (``protocol/secure.py``) để hai kênh có cùng định dạng nội dung.
+    PIECE có ``data`` dạng bytes → ``[0x01][4B piece_index][raw bytes]``; BITFIELD →
+    ``[0x02][4B tổng số mảnh][1 bit/mảnh]``; các thông điệp khác → JSON UTF-8. Dùng chung
+    cho kênh bản rõ (``send_msg``) và kênh mã hóa (``protocol/secure.py``) để hai kênh có
+    cùng định dạng nội dung.
 
     Raises:
-        ValueError: Nếu ``piece_index`` không hợp lệ hoặc nội dung vượt MAX_MESSAGE_BYTES.
+        ValueError: Nếu ``piece_index`` không hợp lệ, BITFIELD vượt MAX_PIECES mảnh hoặc
+            nội dung vượt MAX_MESSAGE_BYTES.
     """
     if (
         payload.get("type") == MessageType.PIECE.value
@@ -103,6 +133,11 @@ def encode_message_body(payload: Dict[str, Any]) -> bytes:
         if 5 + len(data) > MAX_MESSAGE_BYTES:
             raise ValueError("Message vượt giới hạn 2 MiB")
         return _BINARY_PIECE_HEADER.pack(5 + len(data), BINARY_PIECE_TAG, piece_index)[4:] + bytes(data)
+    if payload.get("type") == MessageType.BITFIELD.value:
+        bits = payload["bitfield"]
+        if len(bits) > MAX_PIECES:
+            raise ValueError(f"BITFIELD vượt giới hạn {MAX_PIECES} mảnh")
+        return _BINARY_BITFIELD_HEADER.pack(BINARY_BITFIELD_TAG, len(bits)) + pack_bitfield(bits)
     raw_json = json.dumps(payload).encode('utf-8')
     if not 0 < len(raw_json) <= MAX_MESSAGE_BYTES:
         raise ValueError("Message vượt giới hạn 2 MiB")
@@ -114,10 +149,10 @@ def decode_message_body(raw: bytes) -> Dict[str, Any]:
     Giải nội dung một thông điệp (đã bỏ 4 byte độ dài) thành từ điển.
 
     Byte đầu là ``BINARY_PIECE_TAG`` → frame PIECE nhị phân (``data`` kiểu bytes);
-    còn lại là JSON UTF-8.
+    ``BINARY_BITFIELD_TAG`` → frame BITFIELD (``bitfield`` là danh sách bool); còn lại là JSON UTF-8.
 
     Raises:
-        ValueError: Nếu frame nhị phân quá ngắn hoặc JSON lỗi.
+        ValueError: Nếu frame nhị phân không hợp lệ hoặc JSON lỗi.
     """
     if not raw:
         raise ValueError("Thông điệp rỗng")
@@ -130,6 +165,14 @@ def decode_message_body(raw: bytes) -> Dict[str, Any]:
             "type": MessageType.PIECE.value,
             "piece_index": piece_index,
             "data": raw[5:],
+        }
+    if raw[0] == BINARY_BITFIELD_TAG:
+        if len(raw) < 5:
+            raise ValueError("Frame BITFIELD nhị phân không hợp lệ")
+        count = struct.unpack_from(">I", raw, 1)[0]
+        return {
+            "type": MessageType.BITFIELD.value,
+            "bitfield": unpack_bitfield(raw[5:], count),
         }
     try:
         message = json.loads(raw.decode('utf-8'))
@@ -146,7 +189,7 @@ def send_msg(sock, payload: Dict[str, Any]) -> bool:
 
     Nếu là thông điệp PIECE với ``data`` dạng bytes/bytearray, hàm đóng gói nhị phân
     ``[4B len][0x01][4B piece_index][raw bytes]`` để tránh chi phí Base64; các thông
-    điệp còn lại được mã hóa JSON UTF-8 như cũ. Nếu ``sock`` là kênh mã hóa
+    điệp còn lại do ``encode_message_body`` đóng gói. Nếu ``sock`` là kênh mã hóa
     (``SecureChannel``), kênh đó tự đóng gói, mã hóa và gửi.
 
     Args:

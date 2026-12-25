@@ -397,12 +397,13 @@ class UDPTransfer:
                 return
             self._uploads[nonce] = _UploadSession(addr=addr, piece=piece, acks=acks)
             thread = threading.Thread(target=self._send_piece,
-                                      args=(nonce, piece, pm, addr, acks), daemon=True)
+                                      args=(nonce, piece, pm, addr, acks, payload.hex()),
+                                      daemon=True)
             self._upload_threads.add(thread)
             thread.start()
 
     def _send_piece(self, nonce: bytes, piece: int, pm,
-                    addr: tuple, acks: queue.Queue) -> None:
+                    addr: tuple, acks: queue.Queue, info_hash: str = "") -> None:
         """Gửi toàn bộ các gói của một mảnh với SACK, Adaptive RTO, Fast Retransmit, AIMD và pacing.
 
         Args:
@@ -411,6 +412,7 @@ class UDPTransfer:
             pm: ``PieceManager`` đọc dữ liệu mảnh từ đĩa.
             addr: Địa chỉ ``(ip, port)`` của peer nhận.
             acks: Hàng đợi nhận ``ACK`` đơn lẻ và ``SACK`` 256-bit.
+            info_hash: File chứa mảnh, chỉ dùng cho số liệu upload.
 
         Returns:
             None.
@@ -570,6 +572,9 @@ class UDPTransfer:
         finally:
             if total_packets:
                 stats = {"piece": piece, "peer": f"{addr[0]}:{addr[1]}",
+                         "info_hash": info_hash, "addr": addr,
+                         # Chỉ tính là đã gửi khi bên nhận xác nhận đủ mảnh, giống đường TCP.
+                         "bytes": len(data) if len(confirmed) == total_packets else 0,
                          "acked": len(confirmed), "packets": total_packets,
                          "retransmissions": retransmissions,
                          "rtt_samples": len(rtt_samples),

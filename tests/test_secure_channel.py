@@ -5,7 +5,7 @@ import socket
 import threading
 import unittest
 
-from protocol.messages import create_piece_msg, recv_msg, send_msg
+from protocol.messages import create_bitfield_msg, create_piece_msg, recv_msg, send_msg
 from protocol.secure import SecureChannel, new_keypair
 
 INFO_HASH = "ab" * 32
@@ -35,6 +35,21 @@ class SecureChannelTest(unittest.TestCase):
         self.assertEqual(received[0]["piece_index"], 3)
         send_msg(ch_b, {"type": "HAVE", "piece_index": 3})
         self.assertEqual(recv_msg(ch_a)["type"], "HAVE")
+
+    def test_bitfield_is_one_bit_per_piece_inside_encrypted_channel(self):
+        a, b, ch_a, ch_b = make_pair()
+        relay_in, relay_out = socket.socketpair()
+        for s in (a, b, relay_in, relay_out):
+            self.addCleanup(s.close)
+        owned = [i % 3 == 0 for i in range(10_240)]
+        send_msg(ch_a, create_bitfield_msg(owned))
+        # 4 độ dài + 1 thẻ + 4 số mảnh + 1280 byte bit + 16 thẻ xác thực (JSON cần hơn 60 KB).
+        b.settimeout(2.0)
+        frame = b.recv(65536)
+        self.assertEqual(len(frame), 1_305)
+        relay_in.sendall(frame)
+        ch_b.sock = relay_out
+        self.assertEqual(recv_msg(ch_b), {"type": "BITFIELD", "bitfield": owned})
 
     def test_eavesdropper_sees_no_plaintext(self):
         a, b, ch_a, _ = make_pair()

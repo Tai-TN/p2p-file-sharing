@@ -7,7 +7,7 @@ import time
 from typing import Callable, Dict, List, Optional
 
 from protocol.auth import connect_tracker
-from protocol.messages import MessageType, create_get_peers_msg, recv_msg, send_msg
+from protocol.messages import MessageType, create_get_peers_msg, recv_msg, send_msg, unpack_bitfield
 from storage.metainfo import create_metainfo, save_metainfo, load_metainfo, validate_metainfo
 from storage.piece_manager import PieceManager
 from peer.peer_node import PeerNode
@@ -139,10 +139,13 @@ class P2PClient:
         self._udp_transfer = (UDPTransfer(self._hole_punch_mgr,
                                           self.node.get_piece_manager, window=udp_window)
                               if transport in ("auto", "udp") else None)
+        if self._udp_transfer is not None:
+            self._udp_transfer.on_upload_stats = self._on_udp_upload
         self.udp_candidates: List[Dict] = []
 
         # Bảng nhiệm vụ: { info_hash: task_dict }
         self._tasks: Dict[str, Dict] = {}
+        self._starting_downloads: set[str] = set()  # Đang chuẩn bị tải, chưa vào _tasks
         self._lock = threading.Lock()
         self._punch_active: set[str] = set()
         self._next_punch_signal: Dict[str, float] = {}
@@ -342,6 +345,12 @@ class P2PClient:
         t = threading.Thread(target=_punch_worker, daemon=True, name=f"punch-{peer_id}")
         t.start()
 
+    def _on_udp_upload(self, stats: Dict) -> None:
+        """Ghi nhận mảnh vừa gửi xong qua UDP; đường này không đi qua PeerNode như TCP và relay."""
+        if stats["bytes"]:
+            peer_id = self._hole_punch_mgr.get_peer_id(stats["addr"]) or stats["peer"]
+            self.node.record_udp_upload(stats["info_hash"], peer_id, stats["addr"][0], stats["bytes"])
+
     def _on_punch_failed(self, reason: str) -> None:
         """Callback khi Tracker báo hole punch thất bại."""
         print(f"[P2PClient {self.peer_id}] PUNCH_FAILED: {reason}")
@@ -502,34 +511,40 @@ class P2PClient:
 
         # Kiểm tra đã có nhiệm vụ này chưa
         with self._lock:
-            if info_hash in self._tasks:
+            if info_hash in self._tasks or info_hash in self._starting_downloads:
                 print(f"[P2PClient] Nhiệm vụ '{file_name}' đã tồn tại!")
                 return info_hash
+            # Giữ chỗ ngay trong lock: lệnh thứ hai (bấm đúp nút Tải) không tạo thêm lượt tải.
+            self._starting_downloads.add(info_hash)
 
-        os.makedirs(download_dir, exist_ok=True)
-        download_path = os.path.join(download_dir, file_name)
-        is_folder = "files" in meta["info"]
-        if is_folder and os.path.isfile(download_path):
-            raise ValueError(f"Đã có một tệp tên '{file_name}' ở nơi lưu, không tạo được thư mục cùng tên.")
-        if not is_folder and os.path.isdir(download_path):
-            raise ValueError(f"Đã có một thư mục tên '{file_name}' ở nơi lưu.")
+        try:
+            os.makedirs(download_dir, exist_ok=True)
+            download_path = os.path.join(download_dir, file_name)
+            is_folder = "files" in meta["info"]
+            if is_folder and os.path.isfile(download_path):
+                raise ValueError(f"Đã có một tệp tên '{file_name}' ở nơi lưu, không tạo được thư mục cùng tên.")
+            if not is_folder and os.path.isdir(download_path):
+                raise ValueError(f"Đã có một thư mục tên '{file_name}' ở nơi lưu.")
 
-        pm = PieceManager(download_path, meta)
+            pm = PieceManager(download_path, meta)
 
-        with self._lock:
-            self._tasks[info_hash] = {
-                "name": file_name,
-                "pm": pm,
-                "engine": None,
-                "type": "Download",
-                "status": "Downloading...",
-                "state": STATE_DOWNLOADING,
-                "meta_path": os.path.abspath(meta_file_path),
-                "file_path": os.path.abspath(download_path),
-            }
-            if start_paused:
-                self._tasks[info_hash]["state"] = STATE_PAUSED
-                self._tasks[info_hash]["status"] = "Tạm dừng"
+            with self._lock:
+                self._tasks[info_hash] = {
+                    "name": file_name,
+                    "pm": pm,
+                    "engine": None,
+                    "type": "Download",
+                    "status": "Downloading...",
+                    "state": STATE_DOWNLOADING,
+                    "meta_path": os.path.abspath(meta_file_path),
+                    "file_path": os.path.abspath(download_path),
+                }
+                if start_paused:
+                    self._tasks[info_hash]["state"] = STATE_PAUSED
+                    self._tasks[info_hash]["status"] = "Tạm dừng"
+        finally:
+            with self._lock:
+                self._starting_downloads.discard(info_hash)
 
         if start_paused:
             return info_hash
@@ -753,7 +768,10 @@ class P2PClient:
                 with open(progress_file, "r") as f:
                     data = json.load(f)
                 if data.get("info_hash") == info_hash:
-                    bf = data.get("bitfield") or []
+                    if "bitfield_hex" in data:
+                        bf = unpack_bitfield(bytes.fromhex(data["bitfield_hex"]), len(info["pieces"]))
+                    else:  # File tiến độ của bản cũ: danh sách true/false
+                        bf = data.get("bitfield") or []
                     if bf:
                         resume_progress = round(sum(1 for b in bf if b) * 100.0 / len(bf), 1)
             except Exception:

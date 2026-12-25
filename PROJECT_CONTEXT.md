@@ -88,7 +88,7 @@ Khi truyền dữ liệu file nhị phân qua giao thức JSON:
 | `GET_PEERS_RESPONSE`| Trả về danh sách Peer | Tracker ➔ Peer | `peers: [{"peer_id", "ip", "port"}, ...]` |
 | `HANDSHAKE` | Bắt tay kết nối P2P trực tiếp | Leecher ➔ Seeder | `info_hash`, `peer_id` |
 | `HANDSHAKE_RESPONSE`| Chấp nhận bắt tay | Seeder ➔ Leecher | `info_hash`, `peer_id` |
-| `BITFIELD` | Thông báo các mảnh hiện có | Seeder ➔ Leecher | `bitfield: [True, False, True, ...]` |
+| `BITFIELD` | Thông báo các mảnh hiện có | Seeder ➔ Leecher | Frame nhị phân `[0x02][tổng số mảnh][1 bit/mảnh]` |
 | `REQUEST` | Yêu cầu gửi 1 mảnh | Leecher ➔ Seeder | `piece_index: int` |
 | `PIECE` | Gửi dữ liệu mảnh | Seeder ➔ Leecher | `piece_index`, `data: "<base64_string>"` |
 | `HAVE` | Broadcast báo mạng ta vừa có thêm 1 mảnh mới | Peer ➔ Các Peer khác | `piece_index: int` |
@@ -99,7 +99,7 @@ Khi truyền dữ liệu file nhị phân qua giao thức JSON:
 ## 4. ⚙️ KIẾN TRÚC & CÁC THÀNH PHẦN CỐT LÕI
 
 ### 4.1. Metadata & Piece Storage (`storage/`)
-- **Kích thước mảnh chuẩn (`DEFAULT_PIECE_LENGTH`):** `512 KB` (524,288 bytes).
+- **Kích thước mảnh (`choose_piece_length`):** tự chọn theo dung lượng file: `256 KiB` (đến 256 MiB), `512 KiB` (đến 1 GiB), `1 MiB` (trên 1 GiB). Kích thước đã chọn được ghi trong `.meta.json`.
 - **`info_hash`:** Băm SHA-256 từ canonical JSON của cấu trúc info (`name`, `file_size`, `piece_length`, `pieces`). Định danh duy nhất cho file trong toàn mạng.
 - **Cấp phát đĩa (`Pre-allocation`):** `PieceManager` dùng `truncate(file_size)` để giữ trước khoảng trống đĩa, tránh phân mảnh và lỗi thiếu dung lượng giữa chừng.
 - **Ghi không theo thứ tự (`Out-of-order writes`):** Ghi trực tiếp vào vị trí `offset = piece_index * piece_length` bằng lệnh `seek()` kết hợp `threading.Lock()`.
@@ -116,7 +116,7 @@ Khi truyền dữ liệu file nhị phân qua giao thức JSON:
   - Các `TransferEngine` (Client download): Chạy luồng ngầm cho từng file đang tải. Ngay khi tải được 1 mảnh, `PeerNode` lập tức có thể upload mảnh đó cho peer khác.
 - **Worker Pool Đa luồng Tải Song Song:** Mặc định 4 worker threads. Mỗi worker thread duy trì kết nối socket độc lập tới các peer để tránh block lẫn nhau.
 - **Chiến lược Rarest-First (`peer/selection.py`):** Đếm tần suất xuất hiện của từng mảnh thiếu trong danh sách bitfield của các peer kết nối. Ưu tiên tải mảnh có tần suất ít nhất trong mạng để cân bằng độ phủ dữ liệu trong swarm.
-- **Cơ chế Resume Download:** Định kỳ ghi trạng thái `bitfield` ra `<file>.progress.json`. Khi mở lại, client nạp lại tiến độ từ file json mà không cần quét lại SHA-256 toàn bộ đĩa.
+- **Cơ chế Resume Download:** Ghi trạng thái bitfield (1 bit/mảnh, dạng hex) ra `<file>.progress.json` để hiện phần trăm đã tải. Khi tải tiếp, client luôn xác minh lại SHA-256 trên đĩa.
 
 ---
 
