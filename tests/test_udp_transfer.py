@@ -1,4 +1,6 @@
 import hashlib
+import heapq
+import itertools
 import json
 import math
 import os
@@ -8,7 +10,9 @@ import threading
 import time
 import unittest
 import socket
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from nat.udp_transfer import (
@@ -86,6 +90,63 @@ class FakeManager:
 
     def has_endpoint(self, address):
         return address == self.remote_address
+
+
+class VirtualPath:
+    """Đường truyền chạy bằng đồng hồ ảo, để kết quả không phụ thuộc máy chạy test nhanh hay chậm.
+
+    Đóng vai module ``time``, socket gửi và hàng đợi ACK của ``_send_piece``. SACK của mỗi gói
+    DATA về sau ``sack_delay(seq, lần_gửi)`` giây; ``None`` nghĩa là gói bị mất.
+    """
+
+    def __init__(self, sack_delay, tick=0.0):
+        self.now = 1000.0
+        self.sack_delay = sack_delay
+        self.tick = tick  # > 0: chỉ thức dậy đúng nhịp này, như timer thô của Windows
+
+    def monotonic(self):
+        return self.now
+
+    perf_counter = monotonic
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if self.tick:
+            self.now = math.ceil(self.now / self.tick) * self.tick
+
+    def sendto(self, packet, _address):
+        seq = HEADER.unpack_from(packet)[4]
+        delay = self.sack_delay(seq, self.attempts[seq])
+        self.attempts[seq] += 1
+        self.sent.append((self.now - self.started, seq))
+        if delay is not None:
+            heapq.heappush(self.arrivals, (self.now + delay, seq))
+
+    def empty(self):
+        return not self.arrivals or self.arrivals[0][0] > self.now
+
+    def get_nowait(self):
+        if self.empty():
+            raise queue.Empty
+        _, seq = heapq.heappop(self.arrivals)
+        self.received.add(seq)
+        cum_ack = next(i for i in itertools.count() if i not in self.received)
+        return SACK, seq, _unpack_sack(_pack_sack(cum_ack, self.received))
+
+    def get(self, timeout):
+        arrival = self.arrivals[0][0] if self.arrivals else math.inf
+        self.now = max(self.now, min(self.now + timeout, arrival))
+        return self.get_nowait()
+
+    def send_piece(self, transfer, address, packets=437):
+        """Gửi một mảnh (mặc định 512 KiB); trả về [(giây từ lúc bắt đầu, seq)] của mọi gói DATA."""
+        self.started, self.sent, self.attempts = self.now, [], Counter()
+        self.arrivals, self.received = [], set()
+        pm = SimpleNamespace(read_piece=lambda _piece: bytes(packets * CHUNK_SIZE))
+        transfer.manager._shared_socket = self
+        with patch("nat.udp_transfer.time", self):
+            transfer._send_piece(b"\x03" * 8, 0, pm, address, self)
+        return self.sent
 
 
 class TestUDPTransfer(unittest.TestCase):
@@ -283,7 +344,7 @@ class TestUDPTransfer(unittest.TestCase):
 
     def test_sack_256bit_pack_and_unpack_covers_full_max_window(self):
         self.assertEqual(CHUNK_SIZE, 1200)
-        self.assertEqual(WINDOW, 64)
+        self.assertEqual(WINDOW, 256)
         self.assertEqual(MAX_WINDOW, 256)
         received = set(range(10)) | {150, 266}
         payload = _pack_sack(10, received)
@@ -708,9 +769,11 @@ class TestUDPTransfer(unittest.TestCase):
                     received_chunks[seq] = packet[HEADER.size:]
                     if seq == 4 and not injected:
                         injected = True
-                        # 5 SACK lặp báo đã nhận {1,2,3} nhưng thiếu gói 0, sau đó chốt đủ mảnh.
+                        # 5 SACK lặp báo đã nhận {1,2,3} nhưng thiếu gói 0.
                         for _ in range(5):
                             acks.put((SACK, 3, (0, dup_words)))
+                    elif seq == 0 and injected:
+                        # Gói 0 gửi lại tới nơi thì bên nhận mới chốt đủ mảnh.
                         acks.put((SACK, total_packets - 1, (total_packets, (0, 0, 0, 0))))
                 return len(packet)
 
@@ -731,6 +794,197 @@ class TestUDPTransfer(unittest.TestCase):
             finally:
                 upload.close()
                 pm.close()
+
+
+class TestAdaptiveWindow(unittest.TestCase):
+    """Cửa sổ gửi tự dò theo đường truyền (đồng hồ ảo)."""
+
+    RTT = 0.06
+    PEER = ("203.0.113.5", 40000)
+    OTHER_PEER = ("203.0.113.6", 40000)
+
+    def setUp(self):
+        self.path = VirtualPath(self.no_loss)
+        self.transfer = self.make_transfer()
+
+    def no_loss(self, _seq, _attempt):
+        return self.RTT
+
+    def make_transfer(self, **options):
+        return UDPTransfer(FakeManager(("127.0.0.1", 11071), self.PEER), lambda _hash: None, **options)
+
+    def opening_window(self, transfer=None, address=PEER):
+        """Gửi một mảnh không mất gói; trả về số gói đã gửi trước khi SACK đầu tiên về."""
+        self.path.sack_delay = self.no_loss
+        sent = self.path.send_piece(transfer or self.transfer, address)
+        return sum(1 for at, _ in sent if at < self.RTT - 1e-6)
+
+    def test_next_piece_starts_with_window_learned_for_same_peer(self):
+        self.assertEqual(self.opening_window(), 16)
+        self.assertGreater(self.opening_window(), 64)
+        self.assertEqual(self.opening_window(address=self.OTHER_PEER), 16)
+
+    def test_failed_piece_makes_next_one_probe_from_scratch(self):
+        self.opening_window()
+        self.path.sack_delay = lambda _seq, _attempt: None  # người tải biến mất
+        self.path.send_piece(self.transfer, self.PEER)
+        self.assertEqual(self.opening_window(), 16)
+
+    def test_each_hole_is_resent_as_soon_as_third_later_packet_arrives(self):
+        """Nhiều gói mất cùng lúc thì lấp hết trong một lượt, không đợi lấp xong lỗ này mới tới lỗ kia."""
+        lost = (20, 24, 30, 31, 47)
+        self.path.sack_delay = lambda seq, attempt: None if seq in lost and not attempt else self.RTT
+        sent = self.path.send_piece(self.transfer, self.PEER)
+        for seq in lost:
+            with self.subTest(seq=seq):
+                times = [at for at, sent_seq in sent if sent_seq == seq]
+                third_later = next(at for at, sent_seq in sent if sent_seq == seq + 3)
+                self.assertEqual(len(times), 2)
+                self.assertAlmostEqual(times[1], third_later + self.RTT, delta=0.006)
+
+    def test_packet_lost_twice_is_resent_while_sacks_still_report_it(self):
+        """SACK còn báo thiếu thì gửi lại tiếp sau một vòng đi-về, không chờ RTO (ở đây trên 90 ms)."""
+        self.path.sack_delay = lambda seq, attempt: None if seq == 100 and attempt < 2 else self.RTT
+        sent = self.path.send_piece(self.transfer, self.PEER)
+        times = [at for at, seq in sent if seq == 100]
+        self.assertEqual(len(times), 3)
+        for earlier, later in itertools.pairwise(times):
+            self.assertLess(later - earlier, 0.08)
+
+    def test_window_does_not_grow_while_piece_is_too_short_to_fill_it(self):
+        for _ in range(10):
+            self.path.send_piece(self.transfer, self.PEER, packets=10)
+        self.assertEqual(self.opening_window(), 16)
+
+    def test_window_shrinks_only_when_one_round_loses_over_two_percent(self):
+        """Cho phép mất 2% cửa sổ (ít nhất 1 gói) trong một vòng đi-về; quá mức đó mới giảm × 0,7."""
+        # Mất ở cuối mảnh, nên cửa sổ không kịp tăng lại trước mảnh sau. Trường hợp cuối mất trọn phần
+        # đuôi: không còn gói nào tới sau để SACK báo thiếu, chỉ có RTO phát hiện.
+        for cap, lost, expected in ((16, range(425, 426), 16), (16, range(425, 427), 11),
+                                    (256, range(425, 430), 256), (256, range(425, 431), 179),
+                                    (256, range(425, 434), 179), (256, range(427, 437), 179)):
+            with self.subTest(cap=cap, lost=lost):
+                transfer = self.make_transfer(window=cap)
+                for _ in range(3):  # đủ để cửa sổ lên tới trần
+                    self.opening_window(transfer)
+                self.path.sack_delay = lambda seq, attempt: None if seq in lost and not attempt else self.RTT
+                self.path.send_piece(transfer, self.PEER)
+                self.assertEqual(self.opening_window(transfer), expected)
+
+    def test_losses_in_different_round_trips_are_not_added_up(self):
+        """Hai gói lẻ mất cách nhau hơn một RTT (30 ms) là nhiễu, dù cùng nằm trong 50 ms."""
+        self.path.sack_delay = lambda seq, attempt: None if seq in (380, 402) and not attempt else 0.03
+        transfer = self.make_transfer(window=16)
+        sent = self.path.send_piece(transfer, self.PEER)
+        first, second = (next(at for at, seq in sent if seq == lost) for lost in (380, 402))
+        self.assertTrue(0.03 < second - first < 0.05, second - first)
+        self.assertEqual(self.opening_window(transfer), 16)
+
+    def test_window_grows_by_one_packet_per_round_trip_after_shrinking(self):
+        """Giảm rồi thì tăng từng gói một, kể cả ở các mảnh sau; tăng gấp đôi lại là gây nghẽn ngay."""
+        for _ in range(3):
+            self.opening_window()
+        self.path.sack_delay = lambda seq, attempt: None if 200 <= seq < 220 and not attempt else self.RTT
+        self.path.send_piece(self.transfer, self.PEER)
+        started = self.path.now
+        before = self.opening_window()
+        round_trips = (self.path.now - started) / self.RTT
+        self.assertLess(before, 185)
+        self.assertLessEqual(self.opening_window() - before, round_trips)
+
+    def test_slow_link_with_long_queue_sends_nothing_twice(self):
+        """Đường gửi chậm, modem dồn hàng đợi dài: cửa sổ quá to làm RTT vượt RTO, gói bị tưởng là mất."""
+        link_free_at = 0.0
+
+        def queue_delay(_seq, _attempt):  # 8 ms mỗi gói, khoảng 5 Mbps chia cho 4 mảnh
+            nonlocal link_free_at
+            link_free_at = max(self.path.now, link_free_at) + 0.008
+            return link_free_at - self.path.now + self.RTT
+
+        self.path.sack_delay = queue_delay
+        for _ in range(3):
+            self.assertEqual(len(self.path.send_piece(self.transfer, self.PEER)), 437)
+
+    def test_far_away_peer_still_gets_full_window(self):
+        rtt = 0.3  # đường quốc tế, trễ do khoảng cách chứ không do hàng đợi
+        self.path.sack_delay = lambda _seq, _attempt: rtt
+        for _ in range(4):
+            sent = self.path.send_piece(self.transfer, self.PEER)
+        self.assertEqual(sum(1 for at, _ in sent if at < rtt - 1e-6), 256)
+
+    def test_window_never_shrinks_below_eight(self):
+        self.path.sack_delay = lambda seq, attempt: None if seq % 4 == 0 and not attempt else self.RTT
+        for _ in range(5):
+            self.path.send_piece(self.transfer, self.PEER)
+        self.assertEqual(self.opening_window(), 8)
+
+    def test_short_outage_shrinks_window_only_once(self):
+        """Mất mạng 0,3 giây là một sự cố: gói gửi lại mà mất nữa không làm giảm thêm, và hồi phục ngay."""
+        for _ in range(3):
+            self.opening_window()
+        back_online = self.path.now + 0.3
+        self.path.sack_delay = lambda _seq, _attempt: self.RTT if self.path.now >= back_online else None
+        self.assertLess(self.path.send_piece(self.transfer, self.PEER)[-1][0], 1.0)
+        self.assertGreaterEqual(self.opening_window(), 179)
+
+    def test_first_expiry_does_not_delay_packets_already_in_flight(self):
+        """Gói đầu của đợt mất quá hạn làm RTO gấp đôi; các gói gửi trước lúc đó vẫn phải theo hạn cũ."""
+        for _ in range(3):
+            self.opening_window()
+        # Mất trọn 100 gói cuối: không có gói nào tới sau để SACK báo thiếu, chỉ trông vào RTO (hơn 90 ms).
+        self.path.sack_delay = lambda seq, attempt: None if seq >= 337 and not attempt else self.RTT
+        sent = self.path.send_piece(self.transfer, self.PEER)
+        for lost in (337, 380, 436):
+            with self.subTest(lost=lost):
+                first, second = (at for at, seq in sent if seq == lost)
+                self.assertLess(second - first, 0.12)
+
+    def test_sudden_rtt_rise_is_learned_within_one_piece(self):
+        """RTT vọt quá RTO làm gói nào cũng bị tưởng là mất; mảnh kế tiếp phải hết gửi thừa."""
+        for _ in range(3):
+            self.opening_window()
+        self.path.sack_delay = lambda _seq, _attempt: 2 * self.RTT
+        self.path.send_piece(self.transfer, self.PEER)
+        self.assertEqual(len(self.path.send_piece(self.transfer, self.PEER)), 437)
+
+    def test_packets_beyond_sack_reach_are_not_resent_while_a_hole_persists(self):
+        """SACK chỉ báo được 256 gói sau chỗ thiếu; gói xa hơn chưa được báo không có nghĩa là mất."""
+        for _ in range(3):
+            self.opening_window()
+        self.path.sack_delay = lambda seq, attempt: None if seq == 100 and attempt < 3 else self.RTT
+        sent = [seq for _, seq in self.path.send_piece(self.transfer, self.PEER)]
+        self.assertEqual(sorted(sent), sorted([*range(437), 100, 100, 100]))
+
+    def test_lan_rtt_is_not_inflated_by_coarse_windows_clock(self):
+        """Windows trước Python 3.13: time.monotonic() nhảy từng bước 15,6 ms, RTT 2 ms đo ra 0 hoặc 15,6 ms."""
+        path = VirtualPath(lambda _seq, _attempt: 0.002)
+        path.monotonic = lambda: path.now // 0.015625 * 0.015625
+        stats = []
+        self.transfer.on_upload_stats = stats.append
+        path.send_piece(self.transfer, self.PEER)
+        self.assertLess(stats[0]["rtt_max_ms"], 5.0)
+
+    def test_sack_held_back_by_receiver_is_not_mistaken_for_loss(self):
+        """Bên nhận gom SACK 15 ms, timer thô còn trễ hơn: RTO phải chừa chỗ dù RTT rất đều."""
+        self.path.sack_delay = lambda seq, _attempt: 0.1 if seq < 300 else 0.125
+        self.assertEqual(len(self.path.send_piece(self.transfer, self.PEER)), 437)
+
+    def test_resends_thin_out_when_receiver_disappears(self):
+        """Người tải bấm tạm dừng thì seeder không được báo; không được dội lại các gói suốt 30 giây."""
+        self.path.sack_delay = lambda seq, _attempt: self.RTT if seq < 100 and seq != 50 else None
+        self.path.send_piece(self.transfer, self.PEER)
+        self.assertLess(max(self.path.attempts.values()), 30)
+
+    def test_window_is_spread_over_the_round_trip(self):
+        for _ in range(3):
+            self.opening_window()
+        sent = self.path.send_piece(self.transfer, self.PEER)
+        self.assertAlmostEqual(sum(1 for at, _ in sent if at < self.RTT / 2), 128, delta=8)
+
+    def test_coarse_os_timer_does_not_slow_down_sending(self):
+        """Windows đời cũ chỉ đánh thức mỗi 15,6 ms: ngủ lố bao nhiêu phải gửi bù bấy nhiêu."""
+        self.path.tick = 1 / 64
+        self.assertLess(self.path.send_piece(self.transfer, self.PEER)[-1][0], 0.6)
 
 
 if __name__ == "__main__":

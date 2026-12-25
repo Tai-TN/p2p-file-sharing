@@ -67,13 +67,15 @@ trực tiếp. `--advertise-ip` chỉ dùng khi có địa chỉ **TCP** thực 
 
 Đường TCP trực tiếp và `RELAY` dùng frame `PIECE` nhị phân (`0x01`, tương thích
 ngược JSON Base64), `TCP_NODELAY` và pipeline tối đa 4 yêu cầu mảnh. Đường UDP
-(`P2PF`, buffer socket 4 MiB) mặc định tải tối đa bốn mảnh song song và mỗi mảnh
-có tối đa **64 gói 1200 B** chờ ACK, sử dụng SACK 256-bit, Adaptive RTO
-(`80 ms – 1.5 s`), Fast Retransmit và điều khiển tốc độ AIMD kèm pacing nhẹ.
-Dùng `--udp-parallel 1..4` trên leecher và `--udp-window 16..256` (mặc định 64)
-trên seeder để so cấu hình; ví dụ thử mốc thấp hơn là `--udp-parallel 1` ở
-leecher và `--udp-window 32` ở seeder. Seeder in `ACK`, `gửi_lại`, RTT trung bình
-và RTT cao theo từng mảnh. Leecher in tốc độ `DIRECT_UDP` tính từ byte đã kiểm
+(`P2PF`, buffer socket 4 MiB) mặc định tải tối đa bốn mảnh song song, sử dụng gói
+1200 B, SACK 256-bit, Adaptive RTO (`80 ms – 1.5 s`), Fast Retransmit và điều khiển
+tốc độ AIMD kèm pacing nhẹ. Cửa sổ gửi (số gói chờ ACK của mỗi mảnh) **tự điều chỉnh**
+từ 8 tới 256 gói theo đường truyền và được nhớ cho từng máy nhận, không cần chỉnh tay.
+Chỉ cần cập nhật máy seeder là có tác dụng. `--udp-parallel 1..4` trên leecher và
+`--udp-window 16..256` trên seeder (hạ mức trần, mặc định 256) chỉ dùng khi muốn so
+cấu hình; ví dụ `--udp-window 64` cho mức trần của các bản trước. Seeder in `ACK`,
+`gửi_lại`, `cửa_sổ`, RTT trung bình và RTT cao theo từng mảnh: nếu RTT tăng cao làm
+mạng nhà bị giật lúc đang gửi thì hạ mức trần. Leecher in tốc độ `DIRECT_UDP` tính từ byte đã kiểm
 tra SHA-256; tốc độ tổng còn bao gồm thời gian tìm đường. Để so công bằng, thử
 cùng một file từ 0% trên hai mạng Internet, lặp lại vài lần và so trung vị tốc độ.
 

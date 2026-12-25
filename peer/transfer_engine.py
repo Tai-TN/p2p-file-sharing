@@ -626,8 +626,9 @@ class TransferEngine:
                 break
             # Poll 0.25s giúp bắt được endpoint ngay sau khi hole punch vừa xong.
             time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
-        print(f"[TransferEngine {self.peer_id}] DIRECT_UDP không khả dụng sau "
-              f"tối đa {self.DIRECT_PROBE_TIMEOUT:.0f} giây; chuyển RELAY")
+        if self.is_running:  # Tạm dừng thì không phải lỗi đường truyền
+            print(f"[TransferEngine {self.peer_id}] DIRECT_UDP không khả dụng sau "
+                  f"tối đa {self.DIRECT_PROBE_TIMEOUT:.0f} giây; chuyển RELAY")
         return None
 
     def _download_udp_session(self, peer_id: str | List[str]) -> bool:
@@ -727,7 +728,7 @@ class TransferEngine:
         print(f"[TransferEngine {self.peer_id}] DIRECT_UDP đã xác minh "
               f"{verified_bytes / 1_048_576:.2f} MiB trong {elapsed:.2f} giây "
               f"({rate:.1f} Mbps)")
-        if failed and self.transport == "auto":
+        if failed and self.is_running and self.transport == "auto":
             print(f"[TransferEngine {self.peer_id}] DIRECT_UDP bị đứt; chuyển RELAY")
         return not failed and self.is_running and self.piece_manager.is_complete()
 
@@ -771,6 +772,8 @@ class TransferEngine:
             sock = self._connect_and_handshake(ip, port, timeout=self.DIRECT_TCP_PROBE_TIMEOUT)
             if sock and self._download_tcp_session(sock, peer_id, "DIRECT_TCP"):
                 return
+        if not self.is_running:
+            return
 
         if self.nat_info and self.signal_channel and self.signal_channel.is_connected:
             udp_peer = self._find_udp_peer(peers)
@@ -816,7 +819,7 @@ class TransferEngine:
             no_progress = 0 if after > before else no_progress + 1
             if not self.piece_manager.is_complete():
                 time.sleep(2.0)
-        if not self.piece_manager.is_complete():
+        if self.is_running and not self.piece_manager.is_complete():
             print(f"[TransferEngine {self.peer_id}] Không tải được qua RELAY sau 10 lượt")
             self.is_running = False
 

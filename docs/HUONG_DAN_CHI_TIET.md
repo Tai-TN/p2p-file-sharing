@@ -10,7 +10,7 @@ Tài liệu này giải thích chi tiết kiến trúc hệ thống, danh sách 
 > (`0x01`, tương thích ngược JSON Base64), `TCP_NODELAY`, **pipelining tối đa
 > 4 request** và cơ chế choking. Đường UDP dùng giao thức `P2PF` (chunk 1200 B,
 > SACK 256-bit, Adaptive RTO, Fast Retransmit, AIMD + pacing, buffer 4 MiB,
-> cửa sổ 16–256 mặc định 64) và không dùng thông điệp choking.
+> cửa sổ gửi tự điều chỉnh, tối đa 256 gói) và không dùng thông điệp choking.
 
 ---
 
@@ -240,12 +240,15 @@ sequenceDiagram
 
 - **Socket UDP dùng chung**: Cấu hình `SO_RCVBUF` và `SO_SNDBUF` lên **4 MiB** trong `P2PClient.start()`.
 - **Giao thức `P2PF`**:
-  - `CHUNK_SIZE = 1200` byte, `WINDOW = 64` (tùy chỉnh `16–256` qua `--udp-window`).
+  - `CHUNK_SIZE = 1200` byte. Cửa sổ gửi tự điều chỉnh; `WINDOW = 256` chỉ là trần (hạ xuống `16–256` qua `--udp-window` khi cần thử nghiệm).
   - `REQUEST_RETRY_INTERVAL = 0.25s`, giới hạn upload `MAX_UPLOADS_PER_PEER = 4`, `MAX_TOTAL_UPLOADS = 16`.
   - Gói `SACK = 5` (struct `!I4Q`, payload 36 byte: `cum_ack` + bitmask **256-bit** cho tối đa 256 gói sau `cum_ack`). Phía nhận gửi SACK mỗi 8 gói mới, khi có 3 gói vượt thứ tự sau lỗ (và báo ngay khi lấp xong lỗ cũ), theo timer **15 ms**, và gửi **2 gói SACK hoàn tất** khi đủ mảnh.
 - **Điều khiển phía gửi (`_send_piece`)**:
   - Rút toàn bộ hàng đợi ACK/SACK theo lô mỗi vòng và kiểm tra biên `cum_ack <= total_packets`.
-  - **Adaptive RTO (Jacobson/Karels)**: khởi tạo `0.35s`, giới hạn `80 ms – 1.5 s`.
-  - **Fast Retransmit**: gửi lại ngay `cum_ack` khi SACK xác nhận `>= 3` gói sau lỗ, cooldown lặp lại `max(0.05, srtt or 0.05)`.
-  - **AIMD `cwnd` & pacing**: bắt đầu từ `min(16, window)` tăng tới `window`; khi mất gói giảm `× 0.7` (sàn `8`), tối đa 1 lần giảm mỗi RTT. Pacing nhẹ theo chùm tối đa 4 gói, quét timeout mỗi `20 ms`.
+  - **Adaptive RTO (Jacobson/Karels)**: `srtt + 4·rttvar + 30 ms`, khởi tạo `0.35s`, giới hạn `80 ms – 1.5 s`. Phần `30 ms` chừa chỗ cho bên nhận gom SACK. Có gói quá hạn thì RTO nhân đôi (tối đa một lần mỗi RTO, chỉ áp dụng cho các gói gửi từ lúc đó) cho tới khi có mẫu RTT mới, để seeder không dội gói vào máy đã tạm dừng hoặc mất mạng, và đo lại được khi RTT bỗng vọt lên quá RTO. Gói nằm ngoài tầm báo của SACK (hơn 256 gói sau chỗ thiếu đầu tiên) chưa tính là quá hạn, vì có thể đã tới nơi mà bên nhận chưa báo được.
+  - **Fast Retransmit**: gửi lại ngay **mọi** gói còn thiếu có số thứ tự nhỏ hơn gói mới nhất đã tới nơi từ 3 bậc trở lên, cooldown lặp lại `max(0.05, srtt or 0.05)`.
+  - **AIMD `cwnd`**: mảnh đầu tiên gửi cho một peer bắt đầu từ 16 gói, gấp đôi mỗi RTT tới `ssthresh`, sau đó `+1` gói mỗi RTT; không tăng khi mảnh đã hết gói để gửi. Khi RTT trung bình tới `0,5 s` thì trần tạm hạ về 64 gói, để đường gửi chậm có hàng đợi dài không bị dồn thêm. Chỉ giảm `× 0.7` (sàn `8`) khi một RTT mất quá `2%` cửa sổ và ít nhất 2 gói; mất lẻ tẻ thì chỉ gửi lại. Mỗi gói chỉ tính mất một lần, và gói gửi trước lần giảm gần nhất được bỏ qua vì thuộc cùng một sự cố, nên cửa sổ giảm tối đa 1 lần mỗi RTT.
+  - **Nhớ theo peer (`_path_state`)**: gửi trọn một mảnh thì lưu `cwnd`, `ssthresh`, `srtt`, `rttvar`, `rto` theo địa chỉ UDP của peer để mảnh sau dùng tiếp, không dò lại từ 16. Mảnh hỏng thì xóa. Giữ tối đa 128 peer, chỉ trong RAM.
+  - **Pacing**: chùm tối đa 4 gói rồi nghỉ `srtt / cwnd × số gói` (`0,5–5 ms`). Hệ điều hành đánh thức muộn bao nhiêu thì trừ vào các lần nghỉ sau bấy nhiêu (tối đa `30 ms`), nên timer 15,6 ms của Windows đời cũ không làm chậm việc gửi.
+  - Log `[UDP upload]` của seeder in `cửa_sổ` là `cwnd` lúc gửi xong mảnh.
 - **Quản lý hole punching (`HolePunchManager`)**: Cache kết quả phân giải DNS STUN trong `_keepalive_loop` và tách riêng `_punch_lock` để không giữ `_socket_lock` suốt 5 giây chạy `punch()`.

@@ -1,12 +1,17 @@
 """Kiểm tra ghép lựa chọn peer vào NAT và báo cáo peer lỗi."""
 
+import contextlib
 import hashlib
+import io
 import os
 import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from nat.stun_client import NATType
 from peer.transfer_engine import TransferEngine
 from storage.metainfo import create_metainfo
 from storage.piece_manager import PieceManager
@@ -81,6 +86,84 @@ class MergedRoutesTests(unittest.TestCase):
         self.assertEqual(state.report_bad_peers(info_hash, "a", ["bad"]), [])
         self.assertEqual(state.report_bad_peers(info_hash, "b", ["bad"]), ["bad"])
         self.assertFalse(state.has_peer(info_hash, "bad"))
+
+
+class PauseLogTests(unittest.TestCase):
+    """Bấm tạm dừng không được in ra như một lỗi mạng."""
+
+    PEER = {"peer_id": "seeder", "ip": "127.0.0.1", "port": 6881}
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        source = os.path.join(temp.name, "source.bin")
+        self.data = os.urandom(8 * 1024)
+        with open(source, "wb") as handle:
+            handle.write(self.data)
+        self.pm = PieceManager(os.path.join(temp.name, "target.bin"),
+                               create_metainfo(source, piece_length=1024))
+        self.addCleanup(self.pm.close)
+        self.engine = TransferEngine("leecher", "localhost", 8000, 6881, self.pm, transport="auto")
+        self.engine.is_running = True
+        self.engine.peer_node = None
+
+    def run_auto_route(self, announce, connect_tcp=lambda *_args, **_kwargs: None):
+        """Chạy chế độ auto với tracker và kết nối TCP giả, không có đường UDP; trả về log đã in."""
+        log = io.StringIO()
+        with patch.object(self.engine, "_announce_to_tracker", side_effect=announce), \
+                patch.object(self.engine, "_connect_and_handshake", side_effect=connect_tcp), \
+                patch("peer.transfer_engine.time.sleep"), contextlib.redirect_stdout(log):
+            self.engine._auto_worker_loop()
+        return log.getvalue()
+
+    def test_pause_on_direct_tcp_does_not_announce_relay(self):
+        log = self.run_auto_route(lambda: [self.PEER], lambda *_args, **_kwargs: self.engine.stop())
+        self.assertNotIn("chuyển RELAY", log)
+
+    def test_pause_while_probing_udp_does_not_announce_relay(self):
+        self.engine.nat_info = SimpleNamespace(nat_type=NATType.UNKNOWN)
+        self.engine.udp_transfer = SimpleNamespace(manager=SimpleNamespace(get_endpoint=lambda _peer: None))
+        self.engine.signal_channel = SimpleNamespace(is_connected=True,
+                                                     request_punch=lambda _peer: self.engine.stop())
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            self.assertIsNone(self.engine._find_udp_peer([{**self.PEER, "left": 0, "udp_port": 40000}]))
+        self.assertIn("Thử DIRECT_UDP", log.getvalue())
+        self.assertNotIn("chuyển RELAY", log.getvalue())
+
+    def test_pause_on_relay_is_not_reported_as_failure(self):
+        answers = iter([[self.PEER], []])
+
+        def announce():
+            peers = next(answers)
+            if not peers:
+                self.engine.stop()  # người dùng bấm tạm dừng khi đang ở nhánh relay
+            return peers
+
+        self.assertNotIn("Không tải được qua RELAY", self.run_auto_route(announce))
+
+    def test_ten_relay_rounds_without_progress_are_reported(self):
+        answers = iter([[self.PEER]] + [[]] * 10)
+        self.assertIn("Không tải được qua RELAY sau 10 lượt", self.run_auto_route(lambda: next(answers)))
+        self.assertFalse(self.engine.is_running)
+
+    def test_pause_on_udp_is_not_reported_as_broken_route(self):
+        def request_piece(_peer, _hash, index, length, cancel_event=None):
+            return self.data[index * 1024:index * 1024 + length]
+
+        real_write = self.pm.write_piece
+
+        def write_then_pause(index, data):
+            written = real_write(index, data)
+            self.engine.stop()  # người dùng bấm tạm dừng đúng lúc một mảnh vừa ghi xong
+            return written
+
+        self.engine.udp_transfer = SimpleNamespace(request_piece=request_piece)
+        log = io.StringIO()
+        with patch.object(self.pm, "write_piece", side_effect=write_then_pause), \
+                contextlib.redirect_stdout(log):
+            self.assertFalse(self.engine._download_udp_session("seeder"))
+        self.assertNotIn("chuyển RELAY", log.getvalue())
 
 
 if __name__ == "__main__":

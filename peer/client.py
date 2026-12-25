@@ -82,7 +82,7 @@ class P2PClient:
             advertise_ip: IPv4 công bố trực tiếp cho peer khác khi không dùng STUN.
             transport: Chế độ truyền (``auto``, ``tcp`` hoặc ``udp``).
             udp_parallel: Số mảnh UDP tải đồng thời (1–4).
-            udp_window: Giới hạn cửa sổ gói UDP mỗi mảnh (``MIN_WINDOW..MAX_WINDOW``).
+            udp_window: Trần cửa sổ gói UDP mỗi mảnh (``MIN_WINDOW..MAX_WINDOW``); mức thực tế tự dò.
             regular_slots: Số slot unchoke thường xuyên.
             optimistic_slots: Số slot unchoke lạc quan.
             choking_interval: Chu kỳ cập nhật unchoke (giây).

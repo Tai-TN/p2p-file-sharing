@@ -66,7 +66,8 @@ def parse_args(argv=None):
     parser.add_argument("--udp-parallel", type=int, default=4,
                         help="Số mảnh UDP tải đồng thời (1–4, mặc định: 4)")
     parser.add_argument("--udp-window", type=int, default=WINDOW,
-                        help=f"Số gói UDP chờ ACK mỗi mảnh ({MIN_WINDOW}–{MAX_WINDOW}, mặc định: {WINDOW})")
+                        help=f"Trần số gói UDP chờ ACK mỗi mảnh; mức thực tế tự điều chỉnh "
+                             f"({MIN_WINDOW}–{MAX_WINDOW}, mặc định: {WINDOW})")
     args = parser.parse_args(argv)
     if not 1 <= args.listen_port <= 65535:
         parser.error("listen_port phải nằm trong khoảng 1–65535")
