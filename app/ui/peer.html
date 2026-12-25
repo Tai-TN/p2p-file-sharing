@@ -125,7 +125,7 @@
               </div>
             </div>
             <button class="nav-row" id="btn-advanced"><span><strong>Cài đặt nâng cao</strong><br><span
-                  class="small muted">Số luồng tải, slot tit-for-tat, tự tải tiếp khi mở app</span></span><span
+                  class="small muted">Số luồng tải, slot tit-for-tat, mã hóa, tự tải tiếp khi mở app</span></span><span
                 data-icon="right"></span></button>
           </div>
 
@@ -163,8 +163,11 @@
             </div>
             <div class="group">
               <h3>Bảo mật</h3>
-              <p class="help">Mã hóa kết nối: X25519 + AES-256-GCM, luôn bật cho mọi đường truyền (TCP, relay, UDP). Máy
-                chạy phiên bản cũ chưa có mã hóa sẽ không kết nối được với máy này.</p>
+              <p class="help">Chỉ gửi không mã hóa khi <strong>cả hai máy</strong> cùng tắt mục này; khi đó người trên
+                đường truyền đọc được nội dung file. Dữ liệu qua relay luôn được mã hóa. Máy chạy phiên bản cũ chưa có
+                mã hóa sẽ không kết nối được với máy này.</p>
+              <label class="check"><input type="checkbox" id="s-encrypt"> <span>Mã hóa dữ liệu khi nối thẳng giữa hai
+                  máy (X25519 + AES-256-GCM)</span></label>
             </div>
             <div class="group">
               <h3>Khi mở app</h3>

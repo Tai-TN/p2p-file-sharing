@@ -300,8 +300,12 @@ def create_get_peers_msg(info_hash: str, peer_id: str) -> Dict[str, Any]:
         "peer_id": peer_id
     }
 
-def create_handshake_msg(info_hash: str, peer_id: str, pubkey: str = "") -> Dict[str, Any]:
-    """pubkey: khóa công khai X25519 (base64) để hai peer thỏa thuận khóa mã hóa."""
+def create_handshake_msg(info_hash: str, peer_id: str, pubkey: str = "",
+                         plain: bool = False) -> Dict[str, Any]:
+    """pubkey: khóa công khai X25519 (base64) để hai peer thỏa thuận khóa mã hóa.
+
+    plain: máy này đã tắt mã hóa; chỉ bỏ mã hóa nếu HANDSHAKE_RESPONSE cũng có ``plain``.
+    """
     msg = {
         "type": MessageType.HANDSHAKE.value,
         "info_hash": info_hash,
@@ -309,6 +313,8 @@ def create_handshake_msg(info_hash: str, peer_id: str, pubkey: str = "") -> Dict
     }
     if pubkey:
         msg["pubkey"] = pubkey
+    if plain:
+        msg["plain"] = True
     return msg
 
 def create_pex_msg(peers: list, port: int = 0) -> Dict[str, Any]:

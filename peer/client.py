@@ -74,7 +74,8 @@ class P2PClient:
                  choking_interval: float = 20.0,
                  measurement_window: float = 30.0,
                  max_workers: int = 4,
-                 backup_trackers: Optional[List[Tracker]] = None):
+                 backup_trackers: Optional[List[Tracker]] = None,
+                 encrypt: bool = True):
         """Khởi tạo cấu hình và các thành phần cốt lõi của P2PClient.
 
         Args:
@@ -93,6 +94,7 @@ class P2PClient:
             max_workers: Số peer tải cùng lúc cho mỗi file (chế độ tcp: số luồng tải).
             backup_trackers: Các tracker dự phòng ``[(host, port), ...]``; peer ANNOUNCE tới
                 tất cả và giữ kênh signal tới tất cả, nên tracker chính sập vẫn chạy được.
+            encrypt: False để bỏ mã hóa khi nối thẳng với peer cũng tắt; relay luôn mã hóa.
 
         Returns:
             None.
@@ -105,6 +107,7 @@ class P2PClient:
             raise ValueError(f"udp_window phải trong khoảng {MIN_WINDOW}–{MAX_WINDOW}")
         self.transport = transport
         self.udp_parallel = udp_parallel
+        self.encrypt = encrypt
         self.peer_id = peer_id or f"peer_{secrets.token_hex(8)}"
         self.listen_port = listen_port
         self.tracker_host = tracker_host
@@ -127,7 +130,7 @@ class P2PClient:
                              regular_slots=regular_slots,
                              optimistic_slots=optimistic_slots,
                              choking_interval=choking_interval,
-                             measurement_window=measurement_window)
+                             measurement_window=measurement_window, encrypt=encrypt)
 
         # Kết quả STUN — None trước khi start() được gọi
         self.nat_info: Optional[NATInfo] = None
@@ -139,7 +142,8 @@ class P2PClient:
         self._hole_punch_mgr = HolePunchManager(my_peer_id=self.peer_id, local_port=listen_port)
         self._hole_punch_mgr.on_stun_reply = self._on_stun_reply
         self._udp_transfer = (UDPTransfer(self._hole_punch_mgr,
-                                          self.node.get_piece_manager, window=udp_window)
+                                          self.node.get_piece_manager, window=udp_window,
+                                          encrypt=encrypt)
                               if transport in ("auto", "udp") else None)
         if self._udp_transfer is not None:
             self._udp_transfer.on_upload_stats = self._on_udp_upload
@@ -388,7 +392,8 @@ class P2PClient:
         """Ghi nhận mảnh vừa gửi xong qua UDP; đường này không đi qua PeerNode như TCP và relay."""
         if stats["bytes"]:
             peer_id = self._hole_punch_mgr.get_peer_id(stats["addr"]) or stats["peer"]
-            self.node.record_udp_upload(stats["info_hash"], peer_id, stats["addr"][0], stats["bytes"])
+            self.node.record_udp_upload(stats["info_hash"], peer_id, stats["addr"][0], stats["bytes"],
+                                        stats["encrypted"])
 
     def _on_punch_failed(self, reason: str) -> None:
         """Callback khi Tracker báo hole punch thất bại."""
@@ -638,6 +643,7 @@ class P2PClient:
             udp_parallel=self.udp_parallel,
             trackers=trackers,
             pex=self.node.pex_for(pm.metainfo["info_hash"]),
+            encrypt=self.encrypt,
         )
 
     def _start_download_engine(self, info_hash: str) -> None:
@@ -848,7 +854,8 @@ class P2PClient:
                 result.append({
                     "name": task["name"],
                     "type": task["type"],
-                    "status": (f"{task['status']} [{task['engine'].current_path}]"
+                    "status": (f"{task['status']} [{task['engine'].current_path}"
+                               + (", không mã hóa]" if task["engine"].path_encrypted is False else "]")
                                if task["type"] == "Download" and task.get("engine") is not None
                                and task["engine"].current_path
                                else task["status"]),
@@ -883,7 +890,7 @@ class P2PClient:
             else:
                 snap = {"download_rate": 0.0, "peers": [], "eta_seconds": None,
                         "blocked": False, "downloaded_bytes": 0,
-                        "path": None, "encrypted": False}
+                        "path": None, "encrypted": None}
             downloading = task["state"] == STATE_DOWNLOADING
             down_rate = snap["download_rate"] if downloading else 0.0
             total_down += down_rate
@@ -911,8 +918,8 @@ class P2PClient:
                 "upload_peers": self.node.snapshot_uploads(info_hash),
                 "blocked": snap.get("blocked", False),
                 "path": snap.get("path") if downloading else None,
-                # Chỉ True khi đã nhận dữ liệu thật qua kênh mã hóa trên đường hiện tại.
-                "encrypted": bool(snap.get("encrypted")) if downloading else False,
+                # Theo mảnh vừa nhận thật trên đường hiện tại; None khi chưa nhận mảnh nào.
+                "encrypted": snap.get("encrypted") if downloading else None,
             })
 
         # Tracker được coi là "ok" nếu lần liên lạc gần nhất của bất kỳ engine nào thành công.

@@ -69,6 +69,9 @@ def parse_args(argv=None):
     parser.add_argument("--udp-window", type=int, default=WINDOW,
                         help=f"Trần số gói UDP chờ ACK mỗi mảnh; mức thực tế tự điều chỉnh "
                              f"({MIN_WINDOW}–{MAX_WINDOW}, mặc định: {WINDOW})")
+    parser.add_argument("--encrypt", action=argparse.BooleanOptionalAction, default=True,
+                        help="--no-encrypt: gửi không mã hóa khi nối thẳng tới máy cũng tắt mã hóa; "
+                             "qua relay luôn mã hóa")
     args = parser.parse_args(argv)
     if not 1 <= args.listen_port <= 65535:
         parser.error("listen_port phải nằm trong khoảng 1–65535")
@@ -117,6 +120,7 @@ def main() -> None:
         transport=args.transport,
         udp_parallel=args.udp_parallel,
         udp_window=args.udp_window,
+        encrypt=args.encrypt,
     )
     client.start()
 

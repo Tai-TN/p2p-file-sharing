@@ -2,8 +2,8 @@
 
 Ứng dụng chia sẻ file qua hai mạng Internet mà không cần Tailscale. Tracker và relay
 dùng **cùng một cổng TCP**. Hai peer sau NAT chỉ cần mở kết nối TCP outbound tới VPS;
-UDP outbound được dùng khi thử đường trực tiếp. Dữ liệu giữa hai peer được mã hóa,
-nhưng chưa xác thực khóa (xem mục Giới hạn).
+UDP outbound được dùng khi thử đường trực tiếp. Dữ liệu giữa hai peer mặc định được
+mã hóa, nhưng chưa xác thực khóa (xem mục Giới hạn).
 
 ## 1. Chuẩn bị VPS
 
@@ -123,6 +123,8 @@ không cần mở lại app.
 - Bí mật chung và mã phiên giới hạn người dùng relay; nội dung file được mã hóa riêng
   giữa hai peer (`protocol/secure.py`), nên người chỉ nghe lén không đọc được. Khóa công
   khai chưa được xác thực: relay hoặc máy đứng giữa cố tình tráo khóa vẫn đọc được file.
+- Hai máy cùng tắt mã hóa (`--no-encrypt`, hoặc mục Bảo mật trong Cài đặt nâng cao) thì
+  đường trực tiếp gửi rõ; dữ liệu qua relay vẫn được mã hóa.
 - Máy chạy bản chưa có mã hóa không tải chung được với bản này; mọi peer phải cùng cập
   nhật và cài `cryptography` (`requirements.txt`). Tracker/VPS không cần gói này.
 - `auto` tải cùng lúc từ tối đa 4 peer (mục "Số luồng tải song song" trong Cài đặt

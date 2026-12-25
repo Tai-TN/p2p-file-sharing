@@ -63,7 +63,7 @@ class TransferEngine:
                  transport: str = "tcp", udp_transfer: Optional[Any] = None,
                  udp_parallel: int = 4, strategy: str = "rarest_first",
                  trackers: Optional[List[Tracker]] = None,
-                 pex: Optional[PexManager] = None):
+                 pex: Optional[PexManager] = None, encrypt: bool = True):
         if not isinstance(udp_parallel, int) or not 1 <= udp_parallel <= 4:
             raise ValueError("udp_parallel phải trong khoảng 1–4")
         self.peer_id = peer_id
@@ -89,6 +89,7 @@ class TransferEngine:
         self.udp_transfer = udp_transfer
         self.udp_parallel = udp_parallel
         self.strategy = strategy
+        self.encrypt = encrypt
 
         self.is_running = False
         self.lock = threading.Lock()
@@ -105,9 +106,9 @@ class TransferEngine:
         self._relay_full = False
         self._ranked_pieces: List[int] = []  # Mảnh còn thiếu theo thứ tự nên tải, xếp lại mỗi giây
         self._rank_again_at = 0.0
-        # True chỉ khi đã nhận được ít nhất một mảnh qua kênh mã hóa trên current_path;
-        # giao diện dựa vào cờ này để hiện nhãn "đã mã hóa", không dựa vào tên đường.
-        self.path_encrypted = False
+        # Mảnh gần nhất trên current_path có được mã hóa không; None khi chưa nhận mảnh nào.
+        # Giao diện dựa vào cờ này để hiện nhãn "đã mã hóa", không dựa vào tên đường.
+        self.path_encrypted: Optional[bool] = None
         self._worker_threads: List[threading.Thread] = []
 
         # Quản lý danh sách các peer đã kết nối
@@ -587,7 +588,7 @@ class TransferEngine:
             sock.settimeout(timeout)
             sock.connect((ip, port))
             enable_tcp_nodelay(sock)
-            secure = self._handshake_existing_socket(sock)
+            secure = self._handshake_existing_socket(sock, plain=not self.encrypt)
             if secure is None:
                 sock.close()
             return secure
@@ -596,19 +597,23 @@ class TransferEngine:
                 sock.close()
             return None
 
-    def _handshake_existing_socket(self, sock: socket.socket) -> Optional[SecureChannel]:
+    def _handshake_existing_socket(self, sock: socket.socket,
+                                   plain: bool = False) -> Optional[socket.socket]:
         """HANDSHAKE + trao đổi khóa trên socket direct hoặc relay.
 
         Trả về kênh đã mã hóa, hoặc None nếu bắt tay thất bại hay máy kia không gửi pubkey.
+        Có ``plain`` (nối thẳng, máy này tắt mã hóa) mà máy kia cũng tắt thì trả về chính socket.
         """
         private_key, my_pubkey = new_keypair()
-        if not send_msg(sock, create_handshake_msg(self.info_hash, self.peer_id, my_pubkey)):
+        if not send_msg(sock, create_handshake_msg(self.info_hash, self.peer_id, my_pubkey, plain=plain)):
             return None
         response = recv_msg(sock)
         if not (isinstance(response, dict)
                 and response.get("type") == MessageType.HANDSHAKE_RESPONSE.value
                 and response.get("info_hash") == self.info_hash):
             return None
+        if plain and response.get("plain") is True:
+            return sock
         try:
             return SecureChannel(sock, private_key, response.get("pubkey"),
                                  self.info_hash, is_initiator=True)
@@ -619,13 +624,12 @@ class TransferEngine:
     def _set_path(self, path: str) -> None:
         """Đổi đường truyền đang thử; đường mới chưa được coi là đã mã hóa cho tới mảnh đầu tiên."""
         if path != self.current_path:
-            self.path_encrypted = False
+            self.path_encrypted = None
         self.current_path = path
 
     def _mark_encrypted(self, sock) -> None:
-        """Ghi nhận đã nhận dữ liệu thật qua kênh mã hóa (SecureChannel) trên đường hiện tại."""
-        if getattr(type(sock), "IS_SECURE_CHANNEL", False):
-            self.path_encrypted = True
+        """Ghi nhận mảnh vừa nhận trên đường hiện tại có qua kênh mã hóa (SecureChannel) hay không."""
+        self.path_encrypted = getattr(type(sock), "IS_SECURE_CHANNEL", False)
 
     def _claim_piece(self, bitfield: List[bool], held: set) -> Optional[int]:
         """
@@ -949,8 +953,8 @@ class TransferEngine:
                         self._set_path("DIRECT_UDP")
                         elapsed = max(time.perf_counter() - request_started, 1e-6)
                         selector.record_success(chosen_id, len(data), elapsed)
-                        # Gói UDP chỉ được nhận khi có khóa phiên UdpSession (nat/udp_transfer.py).
-                        self.path_encrypted = True
+                        self.path_encrypted = (self.encrypt
+                                               or chosen_id not in self.udp_transfer.plain_peers)
                         self._record_rate(chosen_id, len(data))
                         verified_bytes += len(data)
                         if self.peer_node:
@@ -1402,6 +1406,7 @@ class TransferEngine:
             ip=ip,
             port=port,
             on_have=self._on_peer_have,
+            encrypt=self.encrypt,
         )
         try:
             if connection.connect(timeout=timeout) and self._has_expected_piece_count(connection):

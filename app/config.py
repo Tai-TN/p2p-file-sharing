@@ -19,11 +19,12 @@ DEFAULTS: Dict[str, Any] = {
     "optimistic_slots": 1,
     "choking_interval": 20,
     "auto_resume": True,
+    "encrypt": True,          # False: gửi không mã hóa khi nối thẳng tới máy cũng tắt
 }
 
 # Các khóa cần khởi động lại app mới có hiệu lực (do PeerNode / engine đã tạo sẵn).
 RESTART_KEYS = {"tracker_host", "tracker_port", "backup_trackers", "listen_port", "peer_name",
-                "max_workers", "regular_slots", "optimistic_slots", "choking_interval"}
+                "max_workers", "regular_slots", "optimistic_slots", "choking_interval", "encrypt"}
 
 LABELS = {
     "tracker_host": "Địa chỉ tracker",
@@ -111,7 +112,7 @@ class AppConfig:
                 if not lo <= num <= hi:
                     raise ValueError(f"{label} phải nằm trong khoảng {lo}–{hi}.")
                 clean[key] = num
-            elif key == "auto_resume":
+            elif key in ("auto_resume", "encrypt"):
                 clean[key] = bool(value)
             elif key == "backup_trackers":
                 # Có thể để trống; nếu có thì mỗi mục phải dạng địa_chỉ:cổng.

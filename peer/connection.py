@@ -31,6 +31,7 @@ class PeerConnection:
         ip: str,
         port: int,
         on_have: Optional[Any] = None,
+        encrypt: bool = True,
     ) -> None:
         self.local_peer_id = local_peer_id
         self.remote_peer_id = remote_peer_id
@@ -38,6 +39,7 @@ class PeerConnection:
         self.ip = ip
         self.port = port
         self.on_have = on_have
+        self.encrypt = encrypt
 
         self.socket: Optional[socket.socket] = None
         self.bitfield: List[bool] = []
@@ -69,8 +71,8 @@ class PeerConnection:
             enable_tcp_nodelay(sock)
 
             private_key, my_pubkey = new_keypair()
-            if not self.send(create_handshake_msg(self.info_hash, self.local_peer_id, my_pubkey),
-                             sock):
+            if not self.send(create_handshake_msg(self.info_hash, self.local_peer_id, my_pubkey,
+                                                  plain=not self.encrypt), sock):
                 raise ConnectionError("Không gửi được HANDSHAKE")
 
             response = recv_msg(sock)
@@ -81,9 +83,10 @@ class PeerConnection:
             ):
                 raise ConnectionError("HANDSHAKE_RESPONSE không hợp lệ")
 
-            # Từ đây mọi thông điệp (kể cả BITFIELD) đều được mã hóa.
-            sock = SecureChannel(sock, private_key, response.get("pubkey"),
-                                 self.info_hash, is_initiator=True)
+            # Từ đây mọi thông điệp (kể cả BITFIELD) đều được mã hóa, trừ khi cả hai máy cùng tắt.
+            if self.encrypt or response.get("plain") is not True:
+                sock = SecureChannel(sock, private_key, response.get("pubkey"),
+                                     self.info_hash, is_initiator=True)
 
             bitfield_msg = recv_msg(sock)
             if not bitfield_msg or bitfield_msg.get("type") != MessageType.BITFIELD.value:

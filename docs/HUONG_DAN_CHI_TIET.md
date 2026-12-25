@@ -55,6 +55,21 @@ File: [protocol/messages.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-shari
 
 - `create_announce_msg()`, `create_get_peers_msg()`, `create_handshake_msg()`, `create_bitfield_msg()`, `create_have_msg()`, `create_request_msg()`, `create_piece_msg()`, `create_keepalive_msg()`.
 
+### 1.3. Tùy chọn mã hóa (`encrypt`)
+
+Mặc định dữ liệu giữa hai peer được mã hóa bằng X25519 + AES-256-GCM (`protocol/secure.py`). Người dùng tắt được ở **Cài đặt nâng cao → Bảo mật** hoặc bằng `run_client.py --no-encrypt`, rồi khởi động lại app. Chỉ khi **cả hai máy cùng tắt** và **nối thẳng** thì dữ liệu mới gửi rõ:
+
+| Máy A | Máy B | Nối thẳng (TCP, UDP) | Relay |
+|---|---|---|---|
+| bật | bật | mã hóa | mã hóa |
+| bật | tắt | mã hóa | mã hóa |
+| tắt | tắt | **không mã hóa** | mã hóa |
+
+- **TCP**: máy tắt mã hóa thêm `"plain": true` vào `HANDSHAKE`. Máy kia cũng tắt thì trả `"plain": true` trong `HANDSHAKE_RESPONSE`, và hai bên dùng tiếp socket thô thay cho `SecureChannel`. Máy đang bật bỏ qua cờ này, nên sửa gói bắt tay trên đường truyền cũng không ép được nó gửi rõ.
+- **UDP**: `REQUEST` của máy tắt mã hóa mang số gói `PLAIN_OK = 1`. Máy gửi cũng tắt thì trả mảnh bằng gói `PLAIN_DATA = 6` (phần đầu 21 byte + dữ liệu). `REQUEST`, `SACK`, `NAK` vẫn được mã hóa và lựa chọn tính riêng cho từng lượt gửi, nên gói giả mạo không đổi được nó. Máy đang bật bỏ mọi gói `PLAIN_DATA`.
+- **Khi không mã hóa**: người trên đường truyền đọc được nội dung file; SHA-256 từng mảnh vẫn loại dữ liệu bị sửa. Giao diện hiện nhãn "không mã hóa", theo mảnh nhận được thật chứ không theo cài đặt.
+- **Chạy chung với bản khác**: bản có mã hóa nhưng chưa có tùy chọn này vẫn tải chung được, và kết nối đó luôn mã hóa. Bản chưa có mã hóa vẫn bị từ chối, kể cả khi đã tắt mã hóa.
+
 ---
 
 ## PHẦN 2: QUẢN LÝ STORAGE & PIECE MANAGER (`storage/`)
@@ -194,7 +209,7 @@ File: [peer/transfer_engine.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-sh
 
 #### 🔹 Tìm đường `auto` & Khởi động nhanh (`peer/client.py`, `peer/transfer_engine.py`)
 - **`_should_try_direct_tcp(peer)`**: Bỏ qua dải private LAN / link-local (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`) khi cả hai peer đều có `public_ip` khác nhau; vẫn thử cùng LAN, loopback và IP public/VPN (`--advertise-ip`). **`DIRECT_TCP_PROBE_TIMEOUT = 2.0s`**.
-- **Tải từ nhiều peer (`_auto_worker_loop()`)**: hỏi tracker mỗi `20s`, mở cho mỗi peer một luồng `_auto_peer_loop()`, seeder trước, tối đa `max_workers` peer. Luồng này nối TCP thẳng nếu được, không thì đi `RELAY` ngay, không chờ đục lỗ. Còn seeder thì không mở relay tới máy đang tải dở (relay giới hạn 8 phiên mỗi peer). Seeder rớt giữa lượt thì thử lại sau khoảng `2s`. Danh sách peer lấy từ `_discover_peers()`: peer học qua PEX hoặc nhớ từ trước (có trường `source`) xếp sau peer tracker vừa trả về, vì có thể đã rời đi. Relay mở qua lần lượt các tracker biết peer đó (`_open_relay()`); mọi đường đều đi trong kênh mã hóa.
+- **Tải từ nhiều peer (`_auto_worker_loop()`)**: hỏi tracker mỗi `20s`, mở cho mỗi peer một luồng `_auto_peer_loop()`, seeder trước, tối đa `max_workers` peer. Luồng này nối TCP thẳng nếu được, không thì đi `RELAY` ngay, không chờ đục lỗ. Còn seeder thì không mở relay tới máy đang tải dở (relay giới hạn 8 phiên mỗi peer). Seeder rớt giữa lượt thì thử lại sau khoảng `2s`. Danh sách peer lấy từ `_discover_peers()`: peer học qua PEX hoặc nhớ từ trước (có trường `source`) xếp sau peer tracker vừa trả về, vì có thể đã rời đi. Relay mở qua lần lượt các tracker biết peer đó (`_open_relay()`); mọi đường đều đi trong kênh mã hóa, trừ khi hai máy cùng tắt (mục 1.3).
 - **Chia mảnh (`_claim_piece()`)**: mỗi phiên nhận một mảnh hiếm nhất chưa ai nhận (Rarest-First) trong `in_flight_pieces`, nên các peer không tải trùng nhau và máy nhanh tự nhận nhiều hơn. Khi chỉ còn các mảnh đang tải dở, phiên rảnh tải trùng một mảnh để máy chậm không kéo dài đoạn cuối.
 - **Nâng ngầm lên UDP (`_find_udp_peer()`)**: trong lúc relay đang tải, nhờ tracker cho hai bên đục lỗ, mỗi lúc một seeder: 3 lần đầu cách nhau `PUNCH_RETRY_INTERVAL = 6.0s`, sau đó mỗi `PUNCH_SLOW_INTERVAL = 60s`. Thông thì mở phiên UDP; relay chỉ thôi xin mảnh khi mảnh UDP đầu tiên đã về và qua SHA-256.
 - **UDP đứt thì về relay**: UDP im lặng `UDP_SILENCE_LIMIT = 5.0s` thì relay chạy lại, UDP có gói trở lại thì relay nhường. Phiên UDP hỏng hẳn (một mảnh lỗi 3 lần) thì bỏ địa chỉ cũ và đục lỗ lại ngay. Đường im quá `KEEPALIVE_INTERVAL = 15s` (như khi tạm dừng lâu) cũng được đục lại trước khi dùng, vì NAT có thể đã đóng lỗ.

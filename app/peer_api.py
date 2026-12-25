@@ -71,6 +71,7 @@ class PeerApi:
             optimistic_slots=config["optimistic_slots"],
             choking_interval=float(config["choking_interval"]),
             max_workers=config["max_workers"],
+            encrypt=config["encrypt"],
         )
 
     # ── Vòng đời ──────────────────────────────────────────────────────── #

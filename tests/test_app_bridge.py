@@ -39,6 +39,12 @@ class AppConfigTest(unittest.TestCase):
         self.assertTrue(cfg.update({"listen_port": "6999"}))
         self.assertEqual(AppConfig(self.tmp)["listen_port"], 6999)
 
+    def test_encryption_stays_on_until_the_user_turns_it_off(self):
+        cfg = AppConfig(self.tmp)
+        self.assertIs(PeerApi(cfg, LogBuffer())._client.encrypt, True)
+        self.assertTrue(cfg.update({"encrypt": False}))  # cần khởi động lại app
+        self.assertIs(PeerApi(AppConfig(self.tmp), LogBuffer())._client.encrypt, False)
+
     def test_tasks_roundtrip(self):
         cfg = AppConfig(self.tmp)
         tasks = [{"type": "Share", "meta_path": "a.meta.json", "file_path": "a", "paused": False}]

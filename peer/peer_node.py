@@ -37,10 +37,12 @@ class PeerNode:
                  optimistic_slots: int = 1,
                  choking_interval: float = 20.0,
                  measurement_window: float = 30.0,
-                 upload_rate_limit: Optional[float] = None):
+                 upload_rate_limit: Optional[float] = None,
+                 encrypt: bool = True):
         self.peer_id = peer_id
         self.host = host
         self.port = port
+        self.encrypt = encrypt
 
         # Bảng quản lý file: { info_hash: PieceManager }
         # Dùng lock riêng vì có thể được cập nhật từ nhiều thread
@@ -90,7 +92,7 @@ class PeerNode:
         self._file_upload_meters: Dict[Tuple[str, str], RateMeter] = {}
         self._file_upload_total: Dict[str, RateMeter] = {}
         self._file_peers: Dict[str, Dict[str, Dict]] = {}
-        self._udp_peer_ips: Dict[str, str] = {}  # peer_id -> IP của peer tải qua UDP
+        self._udp_peers: Dict[str, Dict] = {}  # peer_id -> ip, encrypted của peer tải qua UDP
 
         # Danh sách peer biết được theo từng file (PEX), dùng chung với TransferEngine.
         self._pex: Dict[str, PexManager] = {}
@@ -221,7 +223,7 @@ class PeerNode:
         Args:
             conn: Socket đã kết nối tới peer từ xa.
             addr: Bộ (ip, port) dùng để ghi nhận thống kê peer.
-            via_relay: True nếu socket đi qua relay của tracker (chỉ để hiển thị đường truyền).
+            via_relay: True nếu socket đi qua relay của tracker; đường này luôn mã hóa.
 
         Returns:
             None.
@@ -283,25 +285,32 @@ class PeerNode:
             except ValueError:
                 return
 
+            # Chỉ bỏ mã hóa khi cả hai máy cùng tắt và nối thẳng; qua relay luôn mã hóa.
+            plain = not self.encrypt and not via_relay and msg.get("plain") is True
+
             # HANDSHAKE_RESPONSE vẫn là bản rõ vì máy kia chưa có khóa chung.
-            if not self._send(conn, {
+            response = {
                 "type": MessageType.HANDSHAKE_RESPONSE.value,
                 "info_hash": info_hash,
                 "peer_id": self.peer_id,
                 "pubkey": my_pubkey,
-            }):
+            }
+            if plain:
+                response["plain"] = True
+            if not self._send(conn, response):
                 return
 
-            # Từ đây chỉ dùng kênh mã hóa: thay socket thô trong mọi bảng quản lý socket.
+            # Từ đây dùng kênh mã hóa (trừ khi plain): thay socket thô trong mọi bảng quản lý socket.
             # Chỉ thêm vào _socket_peers sau bước này, để luồng Tit-for-Tat không gửi
             # UNCHOKE dạng bản rõ lên kết nối.
             with self._sock_lock:
-                send_lock = self._send_locks.pop(conn)
-                sent_state = self._sent_choking_states.pop(conn)
-                conn = secure
-                self._active_sockets[key] = conn
-                self._send_locks[conn] = send_lock
-                self._sent_choking_states[conn] = sent_state
+                if not plain:
+                    send_lock = self._send_locks.pop(conn)
+                    sent_state = self._sent_choking_states.pop(conn)
+                    conn = secure
+                    self._active_sockets[key] = conn
+                    self._send_locks[conn] = send_lock
+                    self._sent_choking_states[conn] = sent_state
                 self._socket_peers.setdefault(remote_peer_id, set()).add(conn)
             self._choking.register_peer(remote_peer_id)
 
@@ -311,11 +320,12 @@ class PeerNode:
                     remote_peer_id, {"ip": addr[0], "sockets": 0}
                 )
                 entry["sockets"] += 1
-                # Đường truyền cho giao diện; mọi kết nối tới PeerNode đều đã mã hóa.
+                # Đường truyền cho giao diện.
                 entry["path"] = "RELAY" if via_relay else "DIRECT_TCP"
+                entry["encrypted"] = not plain
             stats_info_hash = info_hash
 
-            # Bước 2: gửi BITFIELD (đã mã hóa)
+            # Bước 2: gửi BITFIELD
             self._send(conn, create_bitfield_msg(pm.get_bitfield()))
 
             # Bước 3: Vòng lặp phục vụ REQUEST
@@ -471,10 +481,11 @@ class PeerNode:
         meter.add(byte_count)
         total.add(byte_count)
 
-    def record_udp_upload(self, info_hash: str, peer_id: str, ip: str, byte_count: int) -> None:
+    def record_udp_upload(self, info_hash: str, peer_id: str, ip: str, byte_count: int,
+                          encrypted: bool) -> None:
         """Ghi nhận mảnh gửi qua UDP để giao diện hiện tốc độ và peer đang tải."""
         with self._stats_lock:
-            self._udp_peer_ips[peer_id] = ip
+            self._udp_peers[peer_id] = {"ip": ip, "encrypted": encrypted}
         self._record_upload_stats(info_hash, peer_id, byte_count)
 
     def file_upload_rate(self, info_hash: str) -> float:
@@ -496,17 +507,15 @@ class PeerNode:
             peers = {p: dict(v) for p, v in self._file_peers.get(info_hash, {}).items()}
             meters = {p: self._file_upload_meters.get((info_hash, p)) for p in peers}
             # UDP không có kết nối để theo dõi: coi là đang tải khi vừa nhận mảnh gần đây.
-            udp_peers = [(p, self._udp_peer_ips[p], meter)
+            udp_peers = [(p, self._udp_peers[p], meter)
                          for (file_hash, p), meter in self._file_upload_meters.items()
-                         if file_hash == info_hash and p in self._udp_peer_ips and p not in peers]
+                         if file_hash == info_hash and p in self._udp_peers and p not in peers]
         result = []
-        for p_id, ip, meter in udp_peers:
+        for p_id, info, meter in udp_peers:
             rate = meter.rate()
             if rate > 0:
-                result.append({"peer_id": p_id, "ip": ip, "rate": rate,
-                               "sent": meter.total, "choke_state": "udp",
-                               # UDPTransfer chỉ gửi được khi đã có khóa phiên UdpSession.
-                               "path": "DIRECT_UDP", "encrypted": True})
+                result.append({"peer_id": p_id, **info, "rate": rate, "sent": meter.total,
+                               "choke_state": "udp", "path": "DIRECT_UDP"})
         for p_id, info in peers.items():
             meter = meters.get(p_id)
             if p_id in optimistic:
@@ -522,8 +531,7 @@ class PeerNode:
                 "sent": meter.total if meter else 0,
                 "choke_state": choke_state,
                 "path": info.get("path", "DIRECT_TCP"),
-                # Peer chỉ được ghi vào bảng này sau khi SecureChannel đã lập xong.
-                "encrypted": True,
+                "encrypted": info["encrypted"],
             })
         result.sort(key=lambda p: (-p["rate"], p["peer_id"]))
         return result

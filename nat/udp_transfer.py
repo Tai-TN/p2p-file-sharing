@@ -9,6 +9,8 @@ Mã hóa (tài liệu thiết kế, mục 5): mọi gói (REQUEST, DATA, ACK, NA
 bằng khóa phiên ``UdpSession`` lấy từ ``HolePunchManager`` theo địa chỉ bên kia.
 Gói trên mạng = phần đầu 21 byte (để rõ, làm AAD) + bộ đếm 8 byte + bản mã + thẻ 16 byte.
 Gói từ địa chỉ chưa có khóa phiên, gói bị sửa hoặc bị phát lại đều bị bỏ, không trả lời.
+Ngoại lệ: hai máy cùng tắt mã hóa thì mảnh đi trong gói ``PLAIN_DATA`` = phần đầu 21 byte + dữ liệu;
+các gói điều khiển vẫn mã hóa, nên không ai giả được yêu cầu gửi rõ.
 """
 
 from dataclasses import dataclass
@@ -24,7 +26,8 @@ from protocol.secure import UDP_OVERHEAD
 
 
 MAGIC = b"P2PF"
-REQUEST, DATA, ACK, NAK, SACK = 1, 2, 3, 4, 5
+REQUEST, DATA, ACK, NAK, SACK, PLAIN_DATA = 1, 2, 3, 4, 5, 6
+PLAIN_OK = 1  # số gói của REQUEST: máy tải cũng tắt mã hóa, nhận được PLAIN_DATA (bản trước luôn gửi 0)
 HEADER = struct.Struct("!4sB8sII")
 SACK_STRUCT = struct.Struct("!I4Q")
 SACK_MASK_BITS = 256
@@ -45,6 +48,7 @@ class _DownloadSession:
     addr: tuple
     piece: int
     inbox: queue.Queue
+    plain: bool = False
 
 
 @dataclass
@@ -102,13 +106,14 @@ class UDPTransfer:
     """Điều phối truyền/nhận mảnh file trực tiếp trên socket UDP dùng chung."""
 
     def __init__(self, manager, piece_provider: Callable[[str], object],
-                 window: int = WINDOW):
+                 window: int = WINDOW, encrypt: bool = True):
         """Khởi tạo bộ truyền UDP.
 
         Args:
             manager: ``HolePunchManager`` cung cấp socket UDP và endpoint đã xác thực.
             piece_provider: Hàm tra cứu ``PieceManager`` theo ``info_hash``.
             window: Trần cửa sổ gửi cho mỗi mảnh (``MIN_WINDOW..MAX_WINDOW``); mức thực tế tự dò.
+            encrypt: False để gửi và nhận mảnh không mã hóa với peer cũng tắt mã hóa.
 
         Returns:
             None.
@@ -118,6 +123,7 @@ class UDPTransfer:
         self.manager = manager
         self.piece_provider = piece_provider
         self.window = window
+        self.encrypt = encrypt
         self._downloads: dict[bytes, _DownloadSession] = {}
         self._uploads: dict[bytes, _UploadSession] = {}
         self._upload_threads: set[threading.Thread] = set()
@@ -125,6 +131,7 @@ class UDPTransfer:
         # addr -> (cwnd, ssthresh, srtt, rttvar, rto) của mảnh gửi trọn gần nhất, để mảnh sau khỏi dò lại.
         self._path_state: dict[tuple, tuple[float, float, float, float, float]] = {}
         self._bad_packet_log: dict[tuple, float] = {}  # địa chỉ -> lần ghi log gần nhất
+        self.plain_peers: set[str] = set()  # peer gửi cho máy này mảnh gần nhất không mã hóa
         self._lock = threading.Lock()
         self._closed = threading.Event()
         self.on_upload_stats = None
@@ -153,7 +160,7 @@ class UDPTransfer:
         """Đóng gói header và gửi một datagram UDP tới ``addr``.
 
         Args:
-            kind: Loại gói tin (``REQUEST``, ``DATA``, ``ACK``, ``NAK``, ``SACK``).
+            kind: Loại gói tin (``REQUEST``, ``DATA``, ``PLAIN_DATA``, ``ACK``, ``NAK``, ``SACK``).
             nonce: Mã phiên 8 byte để ghép đúng luồng tải/gửi mảnh.
             piece: Chỉ số mảnh.
             seq: Số thứ tự gói trong mảnh (hoặc ``last_seq`` với ``SACK``).
@@ -170,7 +177,7 @@ class UDPTransfer:
             return False
         header = HEADER.pack(MAGIC, kind, nonce, piece, seq)
         try:
-            sock.sendto(header + session.seal(header, payload), addr)
+            sock.sendto(header + (payload if kind == PLAIN_DATA else session.seal(header, payload)), addr)
             return True
         except (OSError, ValueError):
             return False
@@ -218,7 +225,7 @@ class UDPTransfer:
             return None
         inbox = queue.Queue(maxsize=MAX_WINDOW * 4)
         with self._lock:
-            self._downloads[nonce] = _DownloadSession(addr=addr, piece=piece_index, inbox=inbox)
+            self._downloads[nonce] = download = _DownloadSession(addr=addr, piece=piece_index, inbox=inbox)
         chunks = math.ceil(expected_length / CHUNK_SIZE)
         buffer = bytearray(expected_length)
         received: set[int] = set()
@@ -237,7 +244,7 @@ class UDPTransfer:
                    and time.monotonic() < deadline):
                 now = time.monotonic()
                 if not received and now >= next_request:
-                    self._send(REQUEST, nonce, piece_index, 0, file_id, addr)
+                    self._send(REQUEST, nonce, piece_index, 0 if self.encrypt else PLAIN_OK, file_id, addr)
                     next_request = now + REQUEST_RETRY_INTERVAL
                 try:
                     kind, seq, payload = inbox.get(timeout=0.015)
@@ -282,6 +289,7 @@ class UDPTransfer:
                                 expires_at=now + PIECE_TIMEOUT,
                                 chunks=chunks,
                             )
+                            (self.plain_peers.add if download.plain else self.plain_peers.discard)(peer_id)
                         return bytes(buffer)
                     if cum_ack > prev_cum:
                         ooo_since_hole = 0
@@ -324,21 +332,30 @@ class UDPTransfer:
         Returns:
             None.
         """
-        if not HEADER.size + UDP_OVERHEAD <= len(data) <= HEADER.size + UDP_OVERHEAD + CHUNK_SIZE:
+        if len(data) < HEADER.size:
             return
         magic, kind, nonce, piece, seq = HEADER.unpack_from(data)
-        if magic != MAGIC or self._closed.is_set():
+        plain = kind == PLAIN_DATA
+        overhead = 0 if plain else UDP_OVERHEAD
+        if (magic != MAGIC or self._closed.is_set()
+                or not overhead <= len(data) - HEADER.size <= overhead + CHUNK_SIZE):
             return
         session = self.manager.get_session(addr)
         if session is None:
             return  # chưa đục lỗ thành công với địa chỉ này: không có khóa
-        try:
-            payload = session.open(data[:HEADER.size], data[HEADER.size:])
-        except ValueError as exc:
-            self._log_bad_packet(addr, str(exc))
-            return
+        if plain:
+            if self.encrypt:
+                self._log_bad_packet(addr, "dữ liệu không mã hóa, trong khi máy này bật mã hóa")
+                return
+            kind, payload = DATA, data[HEADER.size:]
+        else:
+            try:
+                payload = session.open(data[:HEADER.size], data[HEADER.size:])
+            except ValueError as exc:
+                self._log_bad_packet(addr, str(exc))
+                return
         if kind == REQUEST:
-            self._handle_request(nonce, piece, payload, addr)
+            self._handle_request(nonce, piece, payload, addr, seq == PLAIN_OK and not self.encrypt)
             return
         with self._lock:
             download = self._downloads.get(nonce)
@@ -348,6 +365,7 @@ class UDPTransfer:
                 self._completed.pop(nonce, None)
                 completed = None
         if kind in (DATA, NAK) and download and addr == download.addr and piece == download.piece:
+            download.plain = plain
             try:
                 download.inbox.put_nowait((kind, seq, payload))
             except queue.Full:
@@ -376,7 +394,7 @@ class UDPTransfer:
                 pass  # gói DATA kế tiếp sẽ lại nhận NAK
 
     def _handle_request(self, nonce: bytes, piece: int, payload: bytes,
-                        addr: tuple) -> None:
+                        addr: tuple, plain: bool = False) -> None:
         """Kiểm tra yêu cầu tải mảnh và khởi tạo luồng gửi trong giới hạn per-peer/tổng.
 
         Args:
@@ -384,6 +402,7 @@ class UDPTransfer:
             piece: Chỉ số mảnh được yêu cầu.
             payload: 32 byte ``info_hash`` dạng nhị phân.
             addr: Địa chỉ ``(ip, port)`` của peer yêu cầu.
+            plain: Hai máy cùng tắt mã hóa nên gửi mảnh không mã hóa.
 
         Returns:
             None.
@@ -408,13 +427,13 @@ class UDPTransfer:
                 return
             self._uploads[nonce] = _UploadSession(addr=addr, piece=piece, acks=acks)
             thread = threading.Thread(target=self._send_piece,
-                                      args=(nonce, piece, pm, addr, acks, payload.hex()),
+                                      args=(nonce, piece, pm, addr, acks, payload.hex(), plain),
                                       daemon=True)
             self._upload_threads.add(thread)
             thread.start()
 
     def _send_piece(self, nonce: bytes, piece: int, pm,
-                    addr: tuple, acks: queue.Queue, info_hash: str = "") -> None:
+                    addr: tuple, acks: queue.Queue, info_hash: str = "", plain: bool = False) -> None:
         """Gửi toàn bộ các gói của một mảnh với SACK, Adaptive RTO, Fast Retransmit, AIMD và pacing.
 
         Args:
@@ -424,10 +443,12 @@ class UDPTransfer:
             addr: Địa chỉ ``(ip, port)`` của peer nhận.
             acks: Hàng đợi nhận ``ACK`` đơn lẻ và ``SACK`` 256-bit.
             info_hash: File chứa mảnh, chỉ dùng cho số liệu upload.
+            plain: Gửi mảnh không mã hóa.
 
         Returns:
             None.
         """
+        data_kind = PLAIN_DATA if plain else DATA
         total_packets = 0
         confirmed: set[int] = set()
         retransmitted: set[int] = set()
@@ -496,7 +517,7 @@ class UDPTransfer:
                 while (next_seq < total_packets
                        and len(pending) < int(cwnd)
                        and sent_in_burst < 4):
-                    if not self._send(DATA, nonce, piece, next_seq, chunks[next_seq], addr):
+                    if not self._send(data_kind, nonce, piece, next_seq, chunks[next_seq], addr):
                         return
                     pending[next_seq] = time.perf_counter()
                     next_seq += 1
@@ -595,7 +616,7 @@ class UDPTransfer:
                         backed_off_at, old_rto = now, rto
                         rto = min(1.5, rto * 2.0)
                     for pseq in sorted(lost | expired):
-                        if not self._send(DATA, nonce, piece, pseq, chunks[pseq], addr):
+                        if not self._send(data_kind, nonce, piece, pseq, chunks[pseq], addr):
                             return
                         if pseq not in retransmitted:
                             _on_loss(pending[pseq], now)
@@ -605,7 +626,7 @@ class UDPTransfer:
         finally:
             if total_packets:
                 stats = {"piece": piece, "peer": f"{addr[0]}:{addr[1]}",
-                         "info_hash": info_hash, "addr": addr,
+                         "info_hash": info_hash, "addr": addr, "encrypted": not plain,
                          # Chỉ tính là đã gửi khi bên nhận xác nhận đủ mảnh, giống đường TCP.
                          "bytes": len(data) if len(confirmed) == total_packets else 0,
                          "acked": len(confirmed), "packets": total_packets,

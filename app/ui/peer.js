@@ -296,15 +296,16 @@ function peerTable(caption, headers, rows, grid = "peers-grid") {
     </div>`;
 }
 
-// Đường truyền của kết nối; mọi đường (TCP, relay, UDP) đều mã hóa X25519 + AES-256-GCM.
+// Đường truyền của kết nối và dữ liệu trên đó có được mã hóa không.
 const PATH_LABELS = { DIRECT_TCP: "TCP", RELAY: "Relay", DIRECT_UDP: "UDP" };
 
 function pathBadge(path, encrypted) {
   if (!path) return `<span class="muted">—</span>`;
   const label = esc(PATH_LABELS[path] || path);
   // Chỉ hiện ổ khóa khi backend xác nhận đã nhận dữ liệu qua kênh mã hóa,
-  // không suy ra từ tên đường truyền.
-  if (!encrypted) return `<span class="pill gray path">${label} · đang kết nối</span>`;
+  // không suy ra từ tên đường truyền. null: chưa nhận mảnh nào.
+  if (encrypted == null) return `<span class="pill gray path">${label} · đang kết nối</span>`;
+  if (!encrypted) return `<span class="pill amber path" title="Hai máy cùng tắt mã hóa: người trên đường truyền đọc được nội dung file">${label} · không mã hóa</span>`;
   return `<span class="pill green path" title="Đã mã hóa: X25519 + AES-256-GCM">${icon("lock")}${label} · đã mã hóa</span>`;
 }
 
@@ -458,6 +459,7 @@ function loadSettingsForm() {
   if (!cfg) return;
   for (const [key, id] of Object.entries(SETTING_FIELDS)) $("#" + id).value = cfg[key] ?? "";
   $("#s-auto-resume").checked = !!cfg.auto_resume;
+  $("#s-encrypt").checked = !!cfg.encrypt;
   $("#settings-error").textContent = "";
   $("#tracker-test-result").textContent = "";
 }
@@ -466,6 +468,7 @@ async function saveSettings() {
   const values = {};
   for (const [key, id] of Object.entries(SETTING_FIELDS)) values[key] = $("#" + id).value;
   values.auto_resume = $("#s-auto-resume").checked;
+  values.encrypt = $("#s-encrypt").checked;
   const r = await api("save_settings", values);
   if (!r.ok) {
     $("#settings-error").textContent = r.error;
