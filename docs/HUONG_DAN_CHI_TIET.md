@@ -243,6 +243,7 @@ sequenceDiagram
   - `CHUNK_SIZE = 1200` byte. Cửa sổ gửi tự điều chỉnh; `WINDOW = 256` chỉ là trần (hạ xuống `16–256` qua `--udp-window` khi cần thử nghiệm).
   - `REQUEST_RETRY_INTERVAL = 0.25s`, giới hạn upload `MAX_UPLOADS_PER_PEER = 4`, `MAX_TOTAL_UPLOADS = 16`.
   - Gói `SACK = 5` (struct `!I4Q`, payload 36 byte: `cum_ack` + bitmask **256-bit** cho tối đa 256 gói sau `cum_ack`). Phía nhận gửi SACK mỗi 8 gói mới, khi có 3 gói vượt thứ tự sau lỗ (và báo ngay khi lấp xong lỗ cũ), theo timer **15 ms**, và gửi **2 gói SACK hoàn tất** khi đủ mảnh.
+  - `NAK = 4`: bên gửi báo không có mảnh; ngược lại, bên nhận trả `NAK` khi gặp `DATA` của phiên đã bỏ (tạm dừng, hết giờ) để bên gửi dừng phiên đó ngay. Nhờ vậy tải tiếp không phải chờ phiên cũ hết `PIECE_TIMEOUT = 30s`. Bản cũ bỏ qua `NAK` chiều này nên vẫn chạy chung được, nhưng muốn hết chờ thì cả hai máy phải dùng bản mới.
 - **Điều khiển phía gửi (`_send_piece`)**:
   - Rút toàn bộ hàng đợi ACK/SACK theo lô mỗi vòng và kiểm tra biên `cum_ack <= total_packets`.
   - **Adaptive RTO (Jacobson/Karels)**: `srtt + 4·rttvar + 30 ms`, khởi tạo `0.35s`, giới hạn `80 ms – 1.5 s`. Phần `30 ms` chừa chỗ cho bên nhận gom SACK. Có gói quá hạn thì RTO nhân đôi (tối đa một lần mỗi RTO, chỉ áp dụng cho các gói gửi từ lúc đó) cho tới khi có mẫu RTT mới, để seeder không dội gói vào máy đã tạm dừng hoặc mất mạng, và đo lại được khi RTT bỗng vọt lên quá RTO. Gói nằm ngoài tầm báo của SACK (hơn 256 gói sau chỗ thiếu đầu tiên) chưa tính là quá hạn, vì có thể đã tới nơi mà bên nhận chưa báo được.

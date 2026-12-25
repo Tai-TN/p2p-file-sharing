@@ -336,6 +336,14 @@ class UDPTransfer:
                     pass
         elif kind == DATA and completed and addr == completed.addr and piece == completed.piece:
             self._send(SACK, nonce, piece, seq, _pack_sack(completed.chunks, set()), addr)
+        elif kind == DATA and not download and self.manager.has_endpoint(addr):
+            # Phiên đã bỏ (tạm dừng, hết giờ): báo bên gửi dừng, nếu không nó giữ chỗ tới 30 giây.
+            self._send(NAK, nonce, piece, seq, b"", addr)
+        elif kind == NAK and upload and addr == upload.addr and piece == upload.piece:
+            try:
+                upload.acks.put_nowait((NAK, seq, None))
+            except queue.Full:
+                pass  # gói DATA kế tiếp sẽ lại nhận NAK
 
     def _handle_request(self, nonce: bytes, piece: int, payload: bytes,
                         addr: tuple) -> None:
@@ -487,6 +495,8 @@ class UDPTransfer:
 
                 now = time.perf_counter()
                 for kind, ack_seq, sack_data in items:
+                    if kind == NAK:
+                        return
                     newly_acked = 0
                     if kind == ACK:
                         if ack_seq in pending:

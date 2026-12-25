@@ -397,6 +397,55 @@ class TestUDPTransfer(unittest.TestCase):
                 upload.close()
                 download.close()
 
+    def test_resume_after_pause_does_not_wait_for_abandoned_uploads(self):
+        """Tạm dừng rồi tải tiếp: các phiên gửi cũ phải nhả chỗ ngay, kể cả khi lần này xin mảnh khác."""
+        piece_length = 512 * 1024
+        data = os.urandom(8 * piece_length)
+        info_hash = "77" * 32
+        pm = SimpleNamespace(num_pieces=8, has_piece=lambda _index: True,
+                             read_piece=lambda i: data[i * piece_length:(i + 1) * piece_length])
+        a = FakeManager(("127.0.0.1", 11051), ("127.0.0.1", 11052))
+        b = FakeManager(("127.0.0.1", 11052), ("127.0.0.1", 11051))
+        a._shared_socket.remote = b._shared_socket
+        b._shared_socket.remote = a._shared_socket
+        upload = UDPTransfer(a, lambda _hash: pm)
+        download = UDPTransfer(b, lambda _hash: None)
+        paused = threading.Event()
+        deliver = b.on_data_packet
+
+        def pause_midway(packet, address):
+            if a._shared_socket.data_sent > 100:  # chưa mảnh nào trong 4 mảnh xong (437 gói mỗi mảnh)
+                paused.set()
+            deliver(packet, address)
+
+        b.on_data_packet = pause_midway
+
+        def fetch(indexes, cancel_event=None):
+            with ThreadPoolExecutor(4) as pool:
+                return list(pool.map(lambda i: download.request_piece(
+                    "seeder", info_hash, i, piece_length, cancel_event=cancel_event), indexes))
+
+        try:
+            self.assertEqual(fetch(range(4), paused), [None] * 4)
+            started = time.monotonic()
+            pieces = fetch(range(4, 8))
+            self.assertLess(time.monotonic() - started, 5.0)
+            self.assertEqual(b"".join(pieces), data[4 * piece_length:])
+        finally:
+            upload.close()
+            download.close()
+
+    def test_unknown_address_gets_no_reply_to_stray_data(self):
+        manager = FakeManager(("127.0.0.1", 11061), ("127.0.0.1", 11062))
+        transfer = UDPTransfer(manager, lambda _hash: None)
+        packet = HEADER.pack(MAGIC, DATA, b"x" * 8, 0, 0) + b"data"
+        with patch.object(manager._shared_socket, "sendto") as sendto:
+            transfer.handle_packet(packet, ("203.0.113.9", 5000))
+            sendto.assert_not_called()
+            transfer.handle_packet(packet, manager.remote_address)
+            sendto.assert_called_once()
+        transfer.close()
+
     def test_upload_limit_is_per_peer_up_to_total_cap(self):
         """Mỗi peer tối đa 4 phiên upload song song và tổng toàn cục không vượt 16."""
         class AvailablePiece:
