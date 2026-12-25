@@ -48,7 +48,8 @@ class TrackerState:
 
     def register_peer(self, info_hash: str, peer_id: str, ip: str, port: int,
                       downloaded: int = 0, left: int = 0, event: str = "started",
-                      udp_port: int = 0, public_ip: str = "", name: str = "") -> bool:
+                      udp_port: int = 0, public_ip: str = "", name: str = "",
+                      source_ip: str = "") -> bool:
         """
         Đăng ký hoặc cập nhật trạng thái hoạt động của một Peer trong Swarm.
 
@@ -63,6 +64,7 @@ class TrackerState:
             udp_port: Cổng UDP đã ánh xạ NAT (từ STUN) dùng cho hole punch.
             public_ip: Public IP từ STUN để so sánh cùng/khác mạng NAT.
             name: Tên file hiển thị cho giao diện quản trị.
+            source_ip: IP nguồn của kết nối TCP, chỉ dùng để thống kê.
 
         Returns:
             ``False`` nếu peer bị admin chặn, ngược lại ``True``.
@@ -100,6 +102,7 @@ class TrackerState:
                 "ip":        advertised_ip,  # IP tốt nhất để peer khác kết nối
                 "lan_ip":    ip,             # IP LAN gốc — giữ lại để debug
                 "public_ip": public_ip,      # Public IP STUN để peer khác tránh thử LAN khác NAT
+                "source_ip": source_ip,      # IP tracker thấy từ kết nối (chỉ để thống kê)
                 "port":      port,
                 "udp_port":  udp_port,       # UDP port cho hole punch (0 = chưa có)
                 "downloaded": downloaded,
@@ -307,6 +310,8 @@ class TrackerState:
                     peers.append({
                         "peer_id": p["peer_id"],
                         "ip": p["ip"],
+                        "public_ip": p.get("public_ip", ""),
+                        "source_ip": p.get("source_ip", ""),
                         "port": p["port"],
                         "left": left,
                         "progress": 100.0 if total == 0 else round(downloaded * 100.0 / total, 1),
@@ -337,11 +342,13 @@ class TrackerState:
 
     def register_signal_channel(self, peer_id: str, sock: Any,
                                  ip: str, udp_port: int, tcp_port: int,
-                                 candidates: Optional[list] = None) -> None:
+                                 candidates: Optional[list] = None,
+                                 source_ip: str = "") -> None:
         """
         Lưu socket signal channel persistent của một peer.
         Cũng lưu thêm endpoint vào một bảng riêng để PUNCH_REQUEST tra cứu.
         """
+        now = time.monotonic()
         with self._sc_lock:
             # Đóng channel cũ nếu peer kết nối lại
             old = self._signal_channels.get(peer_id)
@@ -357,6 +364,9 @@ class TrackerState:
                 "udp_port": udp_port,
                 "tcp_port": tcp_port,
                 "candidates": candidates or [],
+                "source_ip": source_ip,
+                "connected_at": now,
+                "last_seen": now,
             }
         print(f"[Tracker State] Signal channel đã đăng ký: {peer_id} ({ip}:{udp_port} UDP)")
 
@@ -368,6 +378,26 @@ class TrackerState:
                 return
             self._signal_channels.pop(peer_id)
         print(f"[Tracker State] Signal channel đã ngắt: {peer_id}")
+
+    def touch_signal_channel(self, peer_id: str, sock: Any) -> None:
+        """Ghi lại lần cuối nhận được thông điệp trên signal channel."""
+        with self._sc_lock:
+            info = self._signal_channels.get(peer_id)
+            if info and info["sock"] is sock:
+                info["last_seen"] = time.monotonic()
+
+    def signal_snapshot(self) -> List[Dict[str, Any]]:
+        """Danh sách peer đang giữ signal channel, không kèm socket."""
+        now = time.monotonic()
+        with self._sc_lock:
+            return [{
+                "peer_id": peer_id,
+                "ip": info["ip"][:45], "source_ip": info["source_ip"],
+                "udp_port": info["udp_port"], "tcp_port": info["tcp_port"],
+                "candidates": list(info["candidates"]),
+                "connected_seconds": now - info["connected_at"],
+                "idle_seconds": now - info["last_seen"],
+            } for peer_id, info in self._signal_channels.items()]
 
     def get_signal_info(self, peer_id: str) -> Optional[Dict[str, Any]]:
         """
