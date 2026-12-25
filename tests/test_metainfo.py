@@ -38,6 +38,17 @@ class CreateMetainfoTest(unittest.TestCase):
         self.assertEqual(info["piece_length"], 262_144)
         self.assertEqual(len(info["pieces"]), 3)
 
+    def test_folder_piece_length_follows_total_size(self):
+        # Mỗi tệp 150 MiB chỉ cần mảnh 256 KiB, nhưng cả thư mục 300 MiB thì cần 512 KiB.
+        folder = os.path.join(os.path.dirname(self.source), "folder")
+        os.mkdir(folder)
+        for name in ("a.bin", "b.bin"):
+            with open(os.path.join(folder, name), "wb") as f:
+                f.truncate(150 * MIB)
+        info = create_metainfo(folder)["info"]
+        self.assertEqual(info["piece_length"], 524_288)
+        self.assertEqual(len(info["pieces"]), 600)
+
     def test_explicit_piece_length_is_kept(self):
         info = create_metainfo(self.source, piece_length=100_000)["info"]
         self.assertEqual(info["piece_length"], 100_000)

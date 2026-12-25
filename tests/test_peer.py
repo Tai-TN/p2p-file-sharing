@@ -23,6 +23,8 @@ class TestPeer(unittest.TestCase):
             f.write(self.sample_data)
 
     def tearDown(self):
+        # Dừng engine và đóng file trước khi xóa: Windows không xóa được tệp đang mở.
+        self.doCleanups()
         shutil.rmtree(self.test_dir)
 
     def test_rarest_first_selection(self):
@@ -57,6 +59,7 @@ class TestPeer(unittest.TestCase):
 
             # 3. Khởi chạy Seeder (Có file mẫu 100%)
             seeder_pm = PieceManager(self.sample_file_path, meta)
+            self.addCleanup(seeder_pm.close)
             seeder_pm.verify_all_pieces()
             self.assertTrue(seeder_pm.is_complete())
 
@@ -70,6 +73,7 @@ class TestPeer(unittest.TestCase):
             # 4. Khởi chạy Leecher (Tải file mới)
             download_file_path = os.path.join(self.test_dir, "downloaded.dat")
             leecher_pm = PieceManager(download_file_path, meta)
+            self.addCleanup(leecher_pm.close)
             self.assertFalse(leecher_pm.is_complete())
 
             leecher_node = PeerNode("leecher_01", "127.0.0.1", leecher_port, leecher_pm)

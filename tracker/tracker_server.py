@@ -38,6 +38,8 @@ class TrackerServer:
         self._clients = set()
         self._clients_lock = threading.Lock()
         self._connection_slots = threading.BoundedSemaphore(256)
+        self._punch_lock = threading.Lock()
+        self._punch_counts = {"requests": 0, "offline": 0}
 
     def start(self) -> None:
         """Khởi động máy chủ Tracker Server và luồng dọn dẹp định kỳ."""
@@ -65,6 +67,15 @@ class TrackerServer:
         # Khởi chạy luồng chấp nhận kết nối (Accept thread)
         self.accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self.accept_thread.start()
+
+    def _count_punch(self, name: str) -> None:
+        with self._punch_lock:
+            self._punch_counts[name] += 1
+
+    def punch_snapshot(self) -> dict:
+        """Số yêu cầu đục lỗ và số lần peer đích offline. Tracker không biết đục có thành công không."""
+        with self._punch_lock:
+            return dict(self._punch_counts)
 
     def _accept_loop(self) -> None:
         """Vòng lặp chấp nhận kết nối TCP từ các Peer."""
@@ -169,6 +180,7 @@ class TrackerServer:
                     udp_port=udp_port,
                     public_ip=public_ip,
                     name=str(msg.get("name", "") or "")[:255],
+                    source_ip=client_ip,
                 )
                 if not accepted:
                     send_msg(conn, {
@@ -257,7 +269,7 @@ class TrackerServer:
 
         # Đăng ký channel
         self.state.register_signal_channel(peer_id, conn, ip, udp_port, tcp_port,
-                                           candidates)
+                                           candidates, source_ip=addr[0])
 
         # Xác nhận với peer
         if not self.state.deliver_signal(peer_id,
@@ -276,6 +288,8 @@ class TrackerServer:
 
                 if not msg:
                     break   # peer đóng kết nối (EOF)
+
+                self.state.touch_signal_channel(peer_id, conn)
 
                 msg_type = msg.get("type")
 
@@ -312,10 +326,12 @@ class TrackerServer:
             self.state.deliver_signal(requesting_peer_id, create_punch_failed_msg("target_peer_id bị thiếu"))
             return
 
+        self._count_punch("requests")
         requester_info = self.state.get_signal_info(requesting_peer_id)
         target_info    = self.state.get_signal_info(target_peer_id)
 
         if not target_info:
+            self._count_punch("offline")
             self.state.deliver_signal(requesting_peer_id,
                      create_punch_failed_msg(f"Peer {target_peer_id} không có signal channel"))
             print(f"[Tracker Server] PUNCH_FAILED: {requesting_peer_id} → {target_peer_id} "

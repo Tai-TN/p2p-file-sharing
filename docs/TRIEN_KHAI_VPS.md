@@ -47,6 +47,36 @@ file bí mật. Sau đó chạy `sudo systemctl daemon-reload`,
 `P2P_TRACKER_SECRET='...' python3 run_tracker.py --host 0.0.0.0 --port 8000`.
 Không đưa bí mật vào repository hoặc log.
 
+### Xem thống kê và điều khiển tracker
+
+`run_tracker.py` mở thêm cổng quản trị `8001`, **chỉ trên `127.0.0.1`**. Không mở cổng
+này trên firewall. SSH vào VPS rồi chạy (cần `sudo` để đọc file bí mật):
+
+```sh
+cd /opt/p2p-file-sharing
+sudo python3 tracker_ctl.py --env-file /etc/p2p-file-sharing/tracker.env
+```
+
+Lệnh trên hiện bảng tổng quan, tự làm mới mỗi 2 giây, `Ctrl+C` để thoát mà không dừng
+tracker. Thêm một trong các lệnh con sau để xem chi tiết một lần:
+
+| Lệnh con | Nội dung |
+| --- | --- |
+| `peers` | Public IP, NAT type, thời gian signal online, số file, băng thông relay từng peer |
+| `relay` | Phiên relay đang chạy: hai peer, file, tốc độ, số byte đã chuyển |
+| `swarms` | File đang chia sẻ và tiến độ từng peer |
+| `events`, `blocks` | Hoạt động gần đây, danh sách chặn |
+| `kick PEER_ID` | Gỡ peer khỏi mọi file; peer có thể quay lại ở lần báo danh sau |
+| `block PEER_ID`, `unblock PEER_ID` | Chặn / bỏ chặn peer nhận và báo danh file |
+
+- Số liệu và danh sách chặn nằm trong bộ nhớ, mất khi khởi động lại tracker.
+- `block` không ngắt signal hay phiên relay đang chạy của peer đó.
+- Băng thông relay là số byte tracker chuyển tiếp. VPS nhận rồi gửi lại nên lưu lượng
+  mạng thực tế gấp khoảng hai lần.
+- NAT type suy từ địa chỉ STUN mà client gửi: `symmetric`, `open`, `không STUN` hoặc
+  `chưa rõ` (thường là cone). Tracker không biết đục lỗ UDP có thành công hay không.
+- Đổi cổng bằng `--admin-port` ở cả hai lệnh; `run_tracker.py --admin-port 0` để tắt.
+
 ## 2. Chạy hai peer
 
 Đặt **cùng** `P2P_TRACKER_SECRET` trên VPS và cả hai máy. Ví dụ trên Linux:

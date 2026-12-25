@@ -7,6 +7,7 @@ import unittest
 
 from peer.transfer_engine import TransferEngine
 from protocol.messages import create_bitfield_msg, recv_msg, send_msg
+from protocol.secure import SecureChannel, new_keypair
 from storage.metainfo import create_metainfo
 from storage.piece_manager import PieceManager
 
@@ -38,12 +39,15 @@ class BitfieldPieceCountTest(unittest.TestCase):
                 with conn:
                     conn.settimeout(2.0)
                     handshake = recv_msg(conn)
+                    private_key, pubkey = new_keypair()
                     send_msg(conn, {"type": "HANDSHAKE_RESPONSE", "info_hash": handshake["info_hash"],
-                                    "peer_id": "seeder"})
-                    send_msg(conn, create_bitfield_msg([True] * bitfield_length))
+                                    "peer_id": "seeder", "pubkey": pubkey})
+                    secure = SecureChannel(conn, private_key, handshake["pubkey"],
+                                           handshake["info_hash"], is_initiator=False)
+                    send_msg(secure, create_bitfield_msg([True] * bitfield_length))
                     try:
                         while True:
-                            received.append(recv_msg(conn)["type"])
+                            received.append(recv_msg(secure)["type"])
                             if received[-1] == "REQUEST":
                                 return
                     except (EOFError, OSError):
@@ -58,6 +62,7 @@ class BitfieldPieceCountTest(unittest.TestCase):
             with self.subTest(length=length):
                 port, thread, received = self._fake_seeder(length)
                 sock = self.engine._connect_and_handshake("127.0.0.1", port)
+                self.assertIsNotNone(sock)
                 self.assertFalse(self.engine._download_tcp_session(sock, "seeder", "DIRECT_TCP"))
                 thread.join(3.0)
                 self.assertNotIn("REQUEST", received)

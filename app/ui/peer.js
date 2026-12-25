@@ -81,15 +81,21 @@ function renderHeader(st) {
     return;
   }
   const where = `· ${c.peer_id} · cổng ${c.port}`;
+  // Có tracker dự phòng: hiện "1/2 tracker", di chuột vào xem từng tracker.
+  const ts = c.trackers || [];
+  const label = ts.length > 1
+    ? `${ts.filter(t => t.connected).length}/${ts.length} tracker`
+    : `tracker ${c.tracker}`;
+  text.title = ts.map(t => `${t.tracker}: ${t.connected ? "đang nối" : "mất kết nối"}`).join("\n");
   if (c.tracker_ok === true) {
     dot.className = "dot ok";
-    text.textContent = `Đã kết nối tracker ${c.tracker} ${where}`;
+    text.textContent = `Đã kết nối ${label} ${where}`;
   } else if (c.tracker_ok === false) {
     dot.className = "dot bad";
-    text.textContent = `Không kết nối được tracker ${c.tracker} ${where}`;
+    text.textContent = `Không kết nối được ${label} ${where}`;
   } else {
     dot.className = "dot wait";
-    text.textContent = `Đang kiểm tra tracker ${c.tracker} ${where}`;
+    text.textContent = `Đang kiểm tra ${label} ${where}`;
   }
   $("#total-down").textContent = fmtRate(c.download_rate);
   $("#total-up").textContent = fmtRate(c.upload_rate);
@@ -158,9 +164,9 @@ function renderFiles(st) {
     <div class="tr head files-grid"><span>Tên file</span><span>Trạng thái</span><span>Tiến độ</span><span>Tốc độ</span></div>
     ${tasks.map((t) => `
       <div class="tr clickable files-grid ${t.info_hash === ui.selected ? "selected" : ""}" data-select="${t.info_hash}">
-        <span class="row-flex ellipsis" title="${esc(t.name)}">${icon("file")}<span class="ellipsis">${esc(t.name)}</span></span>
+        <span class="row-flex ellipsis" title="${esc(t.name)}">${icon(t.is_folder ? "folder" : "file")}<span class="ellipsis">${esc(t.name)}</span></span>
         <span>${taskPill(t)}</span>
-        <span><div class="bar ${barClass(t)}"><div style="width:${t.progress}%"></div></div><span class="tiny sec">${t.progress}% · ${fmtBytes(t.file_size)}</span></span>
+        <span><div class="bar ${barClass(t)}"><div style="width:${t.progress}%"></div></div><span class="tiny sec">${t.progress}% · ${sizeLabel(t)}</span></span>
         <span>${taskSpeed(t)}</span>
       </div>`).join("")}
   </div>`);
@@ -210,15 +216,16 @@ function renderDetail(t) {
       ["Còn lại", eta],
       ["Lưu tại", dir, dir],
     ];
+    if (t.path) body += `<div class="small sec mt row-flex">Kết nối: ${pathBadge(t.path, t.encrypted)}</div>`;
     body += t.download_peers.length
       ? peerTable(`Đang tải từ ${t.download_peers.length} peer`,
-          ["Peer", "Có mảnh", "Tốc độ", "Đã nhận"],
-          t.download_peers.map((p) => [
-            `${esc(p.peer_id)} <span class="muted">· ${esc(p.ip)}</span>`,
-            `${p.have}/${t.num_pieces}`,
-            p.rate > 0 ? fmtRate(p.rate) : `<span class="muted">chờ</span>`,
-            fmtBytes(p.received),
-          ]))
+        ["Peer", "Có mảnh", "Tốc độ", "Đã nhận"],
+        t.download_peers.map((p) => [
+          `${esc(p.peer_id)} <span class="muted">· ${esc(p.ip)}</span>`,
+          `${p.have}/${t.num_pieces}`,
+          p.rate > 0 ? fmtRate(p.rate) : `<span class="muted">chờ</span>`,
+          fmtBytes(p.received),
+        ]))
       : `<div class="notice amber mt">${icon("info")}<span>Chưa tìm thấy peer nào có file này. App sẽ tự hỏi lại tracker.</span></div>`;
   } else if (t.state === "paused") {
     title = `${icon("pause")}<span>Tạm dừng: ${esc(t.name)}</span>`;
@@ -233,7 +240,7 @@ function renderDetail(t) {
     title = `${icon("upload")}<span>Đang chia sẻ: ${esc(t.name)}</span>`;
     buttons = `<button class="btn sm" data-act="copy" data-text="${esc(t.meta_path)}">${icon("copy")}Sao chép đường dẫn .meta.json</button>${commonBtns}`;
     stats = [
-      ["Dung lượng", fmtBytes(t.file_size)],
+      ["Dung lượng", sizeLabel(t)],
       ["Đã gửi đi", fmtBytes(t.uploaded_bytes)],
       ["Tốc độ gửi", fmtRate(t.upload_rate)],
       ["Peer đang tải", String(t.upload_peers.length)],
@@ -246,7 +253,7 @@ function renderDetail(t) {
     stats = [
       ["Tiến độ", `${t.progress}%`],
       ["Số mảnh", `${t.have_pieces} / ${t.num_pieces}`],
-      ["Dung lượng", fmtBytes(t.file_size)],
+      ["Dung lượng", sizeLabel(t)],
       ["Lưu tại", dir, dir],
     ];
     body += `<div class="notice red mt">${icon("alert")}<span>${esc(t.error || t.status)}</span></div>`;
@@ -259,7 +266,7 @@ function renderDetail(t) {
   if (t.upload_peers.length && t.state !== "paused") {
     const CHOKE = { unchoked: ["Unchoke", "green"], optimistic: ["Optimistic", "amber"], choked: ["Choke", "gray"], udp: ["UDP", "blue"] };
     body += peerTable(t.state === "seeding" ? `Peer đang tải từ bạn (${t.upload_peers.length})` : `Peer đang tải từ bạn (${t.upload_peers.length})`,
-      ["Peer", "Tốc độ", "Đã gửi", "Trạng thái"],
+      ["Peer", "Tốc độ", "Đã gửi", "Trạng thái", "Kết nối"],
       t.upload_peers.map((p) => {
         const [label, color] = CHOKE[p.choke_state] || [p.choke_state, "gray"];
         return [
@@ -267,8 +274,9 @@ function renderDetail(t) {
           fmtRate(p.rate),
           fmtBytes(p.sent),
           `<span class="pill ${color}">${label}</span>`,
+          pathBadge(p.path, p.encrypted),
         ];
-      }));
+      }), "peers-grid5");
   } else if (t.state === "seeding") {
     body += `<div class="small muted mt">Chưa có peer nào đang tải file này từ bạn.</div>`;
   }
@@ -280,12 +288,24 @@ function renderDetail(t) {
   </div>`;
 }
 
-function peerTable(caption, headers, rows) {
+function peerTable(caption, headers, rows, grid = "peers-grid") {
   return `<div class="small sec mt" style="margin-bottom:2px">${esc(caption)}</div>
     <div class="table">
-      <div class="tr head peers-grid">${headers.map((h) => `<span>${h}</span>`).join("")}</div>
-      ${rows.map((r) => `<div class="tr peers-grid small">${r.map((c, i) => `<span class="${i === 0 ? "ellipsis" : ""}">${c}</span>`).join("")}</div>`).join("")}
+      <div class="tr head ${grid}">${headers.map((h) => `<span>${h}</span>`).join("")}</div>
+      ${rows.map((r) => `<div class="tr ${grid} small">${r.map((c, i) => `<span class="${i === 0 ? "ellipsis" : ""}">${c}</span>`).join("")}</div>`).join("")}
     </div>`;
+}
+
+// Đường truyền của kết nối; mọi đường (TCP, relay, UDP) đều mã hóa X25519 + AES-256-GCM.
+const PATH_LABELS = { DIRECT_TCP: "TCP", RELAY: "Relay", DIRECT_UDP: "UDP" };
+
+function pathBadge(path, encrypted) {
+  if (!path) return `<span class="muted">—</span>`;
+  const label = esc(PATH_LABELS[path] || path);
+  // Chỉ hiện ổ khóa khi backend xác nhận đã nhận dữ liệu qua kênh mã hóa,
+  // không suy ra từ tên đường truyền.
+  if (!encrypted) return `<span class="pill gray path">${label} · đang kết nối</span>`;
+  return `<span class="pill green path" title="Đã mã hóa: X25519 + AES-256-GCM">${icon("lock")}${label} · đã mã hóa</span>`;
 }
 
 async function removeTask(hash) {
@@ -309,6 +329,11 @@ async function removeTask(hash) {
 
 /* ── Chia sẻ file ───────────────────────────── */
 
+/* Dung lượng kèm số tệp khi là thư mục: "85 MB · 12 tệp". */
+function sizeLabel(x) {
+  return fmtBytes(x.file_size ?? x.size) + (x.is_folder ? ` · ${x.file_count} tệp` : "");
+}
+
 async function startShare(path) {
   if (!path) return;
   const r = await api("share", path);
@@ -323,7 +348,7 @@ function renderJobs(st) {
       const pct = j.total ? Math.round((j.done / j.total) * 100) : 0;
       const label = j.stage === "verify" ? "Đang kiểm tra file nguồn (SHA-256)…" : "Đang tính SHA-256 từng mảnh…";
       return `<div class="card">
-        <div class="card-head"><div class="card-title">${icon("file")}<span>${esc(j.name)}</span><span class="muted small">· ${fmtBytes(j.size)}</span></div></div>
+        <div class="card-head"><div class="card-title">${icon(j.is_folder ? "folder" : "file")}<span>${esc(j.name)}</span><span class="muted small">· ${sizeLabel(j)}</span></div></div>
         <div class="kv"><span>Số mảnh</span><span>${j.total || "…"}</span></div>
         <div class="small sec mt">${label}</div>
         <div class="bar" style="margin-top:4px"><div style="width:${pct}%"></div></div>
@@ -383,9 +408,9 @@ function renderPreview() {
     : `<span class="muted">không rõ</span>`;
 
   box.innerHTML = `<div class="card">
-    <div class="card-head"><div class="card-title">${icon("file")}<span>${esc(p.name)}</span></div></div>
+    <div class="card-head"><div class="card-title">${icon(p.is_folder ? "folder" : "file")}<span>${esc(p.name)}</span></div></div>
     <div class="kv">
-      <span>Dung lượng</span><span>${fmtBytes(p.file_size)} · ${p.num_pieces} mảnh × ${fmtBytes(p.piece_length)}</span>
+      <span>Dung lượng</span><span>${sizeLabel(p)} · ${p.num_pieces} mảnh × ${fmtBytes(p.piece_length)}</span>
       <span>Tracker</span><span>${esc(p.tracker || "—")}</span>
       <span>Mã file</span><span class="mono tiny" title="${esc(p.info_hash)}">${esc(p.info_hash.slice(0, 16))}…</span>
       <span>Peer đang có</span><span>${peers}</span>
@@ -421,7 +446,8 @@ async function startDownload(btn) {
 /* ── Cài đặt ────────────────────────────────── */
 
 const SETTING_FIELDS = {
-  tracker_host: "s-tracker-host", tracker_port: "s-tracker-port", listen_port: "s-listen-port",
+  tracker_host: "s-tracker-host", tracker_port: "s-tracker-port",
+  backup_trackers: "s-backup-trackers", listen_port: "s-listen-port",
   peer_name: "s-peer-name", download_dir: "s-download-dir", meta_dir: "s-meta-dir",
   max_workers: "s-max-workers", regular_slots: "s-regular-slots",
   optimistic_slots: "s-optimistic-slots", choking_interval: "s-choking-interval",
@@ -588,6 +614,7 @@ document.addEventListener("click", async (e) => {
 });
 
 $("#btn-pick-share").addEventListener("click", async () => startShare(await api("pick_file")));
+$("#btn-pick-share-folder").addEventListener("click", async () => startShare(await api("pick_folder")));
 $("#btn-pick-meta").addEventListener("click", async () => {
   const path = await api("pick_meta_file");
   if (path) loadPreview(path);

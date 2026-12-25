@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 from peer.connection import PeerConnection
 from protocol.messages import MessageType
+from protocol.secure import SecureChannel, new_keypair
 
 
 class FakeSocket:
@@ -35,7 +36,9 @@ class TestPeerConnection(unittest.TestCase):
             [
                 {
                     "type": MessageType.HANDSHAKE_RESPONSE.value,
-                    "info_hash": "hash",
+                    "info_hash": "ab" * 32,
+                    # Máy kia phải trả khóa công khai thì mới lập được kênh mã hóa.
+                    "pubkey": new_keypair()[1],
                 },
                 {
                     "type": MessageType.BITFIELD.value,
@@ -46,12 +49,15 @@ class TestPeerConnection(unittest.TestCase):
         socket_factory.return_value = fake_socket
         receive_message.side_effect = fake_socket.received_messages
 
-        connection = PeerConnection("local", "remote", "hash", "127.0.0.1", 7001)
+        connection = PeerConnection("local", "remote", "ab" * 32, "127.0.0.1", 7001)
 
         self.assertTrue(connection.connect())
         self.assertEqual(connection.bitfield, [True, False])
-        self.assertIs(connection.socket, fake_socket)
+        # Sau HANDSHAKE, socket được bọc trong kênh mã hóa.
+        self.assertIsInstance(connection.socket, SecureChannel)
+        self.assertIs(connection.socket.sock, fake_socket)
         self.assertEqual(send_message.call_count, 1)
+        self.assertIn("pubkey", send_message.call_args_list[0].args[1])
 
         connection.close()
         self.assertTrue(fake_socket.closed)

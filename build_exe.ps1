@@ -10,7 +10,8 @@ python -m pip install -r requirements.txt
 $common = @("--noconfirm", "--clean", "--onefile", "--windowed", "--add-data", "app/ui;app/ui")
 
 # Loại các gói có trong môi trường Python nhưng app không dùng, để file .exe nhẹ hơn.
-$exclude = @("twisted", "tornado", "cryptography", "setuptools", "wheel", "pkg_resources", "pyasn1",
+# Không loại "cryptography": peer cần nó để mã hóa kết nối (protocol/secure.py).
+$exclude = @("twisted", "tornado", "setuptools", "wheel", "pkg_resources", "pyasn1",
              "jinja2", "numpy", "matplotlib", "pandas", "PIL", "scipy", "tkinter", "unittest", "pytest",
              # Trên Windows pywebview dùng WebView2 (Edge), không cần backend Qt (>100 MB).
              "PyQt5", "PyQt6", "PySide2", "PySide6", "qtpy", "webview.platforms.qt")

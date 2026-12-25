@@ -68,8 +68,9 @@ class UploadSpeedTest(unittest.TestCase):
              patch.object(STUNClient, "gather_candidates", local_candidates):
             task = self._assert_seeder_sees_upload("udp", "DIRECT_UDP")
         # Người tải qua UDP cũng phải có trong bảng "Peer đang tải từ bạn".
-        self.assertEqual([(p["peer_id"], p["ip"], p["sent"]) for p in task["upload_peers"]],
-                         [("leecher", "127.0.0.1", FILE_SIZE)])
+        self.assertEqual([(p["peer_id"], p["ip"], p["sent"], p.get("path"), p.get("encrypted"))
+                          for p in task["upload_peers"]],
+                         [("leecher", "127.0.0.1", FILE_SIZE, "DIRECT_UDP", True)])
 
     def test_relay(self):
         with patch.object(STUNClient, "get_public_endpoint", return_value=None), \

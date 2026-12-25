@@ -15,7 +15,9 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from nat.hole_punch import UDPHolePuncher, HolePunchManager, PROBE_PREFIX, ACK_PREFIX
+from nat.hole_punch import (UDPHolePuncher, HolePunchManager, PROBE_PREFIX, ACK_PREFIX,
+                            build_punch_packet, parse_punch_packet)
+from protocol.secure import new_keypair
 from peer.client import P2PClient
 from peer.transfer_engine import TransferEngine
 from nat.stun_client import STUNClient, NATInfo, NATType
@@ -61,6 +63,41 @@ class TestHolePunch(unittest.TestCase):
             client._on_punch_signal(msg)
             release.set()
             punch.assert_called_once_with(msg)
+
+    def test_punch_packet_format(self):
+        _, pub = new_keypair()
+        packet = build_punch_packet(PROBE_PREFIX, "peer_A-1", pub)
+        self.assertEqual(parse_punch_packet(packet), (True, "peer_A-1", pub))
+        self.assertEqual(parse_punch_packet(build_punch_packet(ACK_PREFIX, "b", pub)),
+                         (False, "b", pub))
+        for bad in (PROBE_PREFIX + b"peer_A",                     # kiểu cũ
+                    PROBE_PREFIX + b"peer_A:" + b"A" * 44,        # 33 byte sau giải mã
+                    PROBE_PREFIX + b"pe:er:" + pub.encode(),      # peer_id có ':'
+                    PROBE_PREFIX + b":" + pub.encode(),           # thiếu peer_id
+                    b"P2PF" + bytes(30)):
+            self.assertIsNone(parse_punch_packet(bad), bad)
+
+    def test_punch_ignores_changed_pubkey(self):
+        """Trong một lần đục lỗ chỉ giữ khóa công khai đầu tiên của đối phương."""
+        import queue
+
+        class SendSocket:
+            def gettimeout(self):
+                return 0.2
+
+            def sendto(self, data, address):
+                pass
+
+        first, second = new_keypair()[1], new_keypair()[1]
+        inbox = queue.Queue()
+        addr = ("203.0.113.2", 40002)
+        inbox.put((build_punch_packet(PROBE_PREFIX, "peer_B", first), addr))
+        inbox.put((build_punch_packet(ACK_PREFIX, "peer_B", second), addr))  # khóa khác: bỏ
+        inbox.put((build_punch_packet(ACK_PREFIX, "peer_B", first), addr))
+        puncher = UDPHolePuncher(6881, "peer_A", shared_socket=SendSocket(), incoming=inbox)
+        ok, _ = puncher.punch("203.0.113.2", 40002, "peer_B", 1.0)
+        self.assertTrue(ok)
+        self.assertEqual(puncher.last_peer_pubkey, first)
 
     def test_constants(self):
         self.assertTrue(PROBE_PREFIX.startswith(b"P2P_PUNCH:"))
@@ -140,6 +177,13 @@ class TestHolePunch(unittest.TestCase):
                     self.assertTrue(future_a.result(timeout=4)["udp_success"])
                     self.assertTrue(future_b.result(timeout=4)["udp_success"])
                 self.assertEqual(sock_a.getsockname()[1], endpoint.public_port)
+                # Hai bên có khóa phiên khớp nhau: A mã hóa thì B giải được
+                session_a = mgr_a.get_session(mgr_a.get_endpoint("peer_B"))
+                session_b = mgr_b.get_session(mgr_b.get_endpoint("peer_A"))
+                self.assertIsNotNone(session_a)
+                self.assertIsNotNone(session_b)
+                header = bytes(21)
+                self.assertEqual(session_b.open(header, session_a.seal(header, b"hi")), b"hi")
             finally:
                 mgr_a.close()
                 mgr_b.close()
@@ -154,9 +198,16 @@ class TestHolePunch(unittest.TestCase):
             mgr = HolePunchManager("seeder", seeder_sock.getsockname()[1])
             mgr.set_socket(seeder_sock)
             try:
+                # Gói kiểu cũ (không có pubkey) bị bỏ qua: không trả ACK
                 leecher_sock.sendto(PROBE_PREFIX + b"leecher", seeder_sock.getsockname())
+                leecher_sock.settimeout(0.4)
+                with self.assertRaises(socket.timeout):
+                    leecher_sock.recvfrom(512)
+                leecher_sock.settimeout(1.0)
+                probe = build_punch_packet(PROBE_PREFIX, "leecher", new_keypair()[1])
+                leecher_sock.sendto(probe, seeder_sock.getsockname())
                 data, addr = leecher_sock.recvfrom(512)
-                self.assertEqual(data, ACK_PREFIX + b"seeder")
+                self.assertEqual(data, build_punch_packet(ACK_PREFIX, "seeder", mgr.udp_pubkey))
                 self.assertEqual(addr[1], seeder_sock.getsockname()[1])
             finally:
                 mgr.close()

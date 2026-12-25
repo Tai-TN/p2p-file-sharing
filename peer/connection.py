@@ -11,11 +11,13 @@ from protocol.messages import (
     MessageType,
     create_handshake_msg,
     create_interested_msg,
+    create_pex_msg,
     create_request_msg,
     enable_tcp_nodelay,
     recv_msg,
     send_msg,
 )
+from protocol.secure import SecureChannel, new_keypair
 
 
 class PeerConnection:
@@ -66,7 +68,9 @@ class PeerConnection:
             sock.connect((self.ip, self.port))
             enable_tcp_nodelay(sock)
 
-            if not self.send(create_handshake_msg(self.info_hash, self.local_peer_id), sock):
+            private_key, my_pubkey = new_keypair()
+            if not self.send(create_handshake_msg(self.info_hash, self.local_peer_id, my_pubkey),
+                             sock):
                 raise ConnectionError("Không gửi được HANDSHAKE")
 
             response = recv_msg(sock)
@@ -76,6 +80,10 @@ class PeerConnection:
                 or response.get("info_hash") != self.info_hash
             ):
                 raise ConnectionError("HANDSHAKE_RESPONSE không hợp lệ")
+
+            # Từ đây mọi thông điệp (kể cả BITFIELD) đều được mã hóa.
+            sock = SecureChannel(sock, private_key, response.get("pubkey"),
+                                 self.info_hash, is_initiator=True)
 
             bitfield_msg = recv_msg(sock)
             if not bitfield_msg or bitfield_msg.get("type") != MessageType.BITFIELD.value:
@@ -130,6 +138,35 @@ class PeerConnection:
         if sent:
             self.last_activity = time.monotonic()
         return sent
+
+    def exchange_pex(self, peers: List[Dict[str, Any]], my_port: int,
+                     timeout: float = 3.0) -> Optional[List[Any]]:
+        """
+        Hỏi–đáp PEX trên kết nối này: gửi danh sách peer mình biết, chờ danh sách của bên kia.
+
+        Các thông điệp điều khiển đến xen giữa (UNCHOKE, HAVE...) vẫn được xử lý như thường.
+        Máy chạy bản cũ không hiểu PEX sẽ im lặng; khi đó chờ tối đa ``timeout`` giây.
+
+        Returns:
+            Danh sách ``peers`` bên kia gửi, hoặc ``None`` nếu không nhận được trả lời.
+        """
+        if self.socket is None or not self.send(create_pex_msg(peers, my_port)):
+            return None
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self.socket.settimeout(remaining)
+                message = self.receive()
+                if not message:
+                    return None
+                if message.get("type") == MessageType.PEX.value:
+                    peers_back = message.get("peers")
+                    return peers_back if isinstance(peers_back, list) else None
+        except (OSError, EOFError, ValueError):
+            return None
 
     def send_interested(self) -> bool:
         """Báo cho Peer từ xa biết rằng ta đang cần nhận piece."""

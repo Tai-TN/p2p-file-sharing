@@ -185,6 +185,17 @@ class ClientUiApiTest(unittest.TestCase):
         client.download_file(meta_path, dl_dir)
         self.assertEqual(client.snapshot()["tasks"][0]["info_hash"], info_hash)
 
+    def test_download_can_be_retried_after_name_clash(self):
+        info_hash, meta_path, dl_dir = self._saved_meta()
+        client = self._client("peer_clash")
+        clash = os.path.join(dl_dir, "data.bin")
+        os.makedirs(clash)  # nơi lưu đã có thư mục cùng tên với file cần tải
+        with self.assertRaisesRegex(ValueError, "thư mục tên"):
+            client.download_file(meta_path, dl_dir)
+        os.rmdir(clash)
+        client.download_file(meta_path, dl_dir)
+        self.assertEqual(client.snapshot()["tasks"][0]["info_hash"], info_hash)
+
     def test_paused_download_saves_compact_progress(self):
         _, meta_path, dl_dir = self._saved_meta()
         # Trên đĩa đã có sẵn 2 mảnh đầu đúng, phần còn lại rỗng.

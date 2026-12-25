@@ -46,7 +46,8 @@ File: [protocol/messages.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-shari
   - Với `PIECE` có `data` dạng `bytes`/`bytearray`: gửi frame nhị phân **`[4B length][0x01][4B piece_index][raw bytes]`**, giảm 25% băng thông so với Base64 và gửi tách header/payload để tránh copy thừa.
   - Các thông điệp còn lại (bao gồm `PIECE` JSON cũ): đóng gói JSON UTF-8 với **4-byte length prefix**; kiểm tra `piece_index` và giới hạn `MAX_MESSAGE_BYTES`.
 - **`recv_msg(sock) -> dict`**: Đọc length prefix, chặn frame quá 2 MiB; nhận diện byte tag `0x01` để giải mã Binary `PIECE` (trả `data` dạng `bytes`) và vẫn tương thích ngược với `PIECE` JSON Base64 cũ. Ném exception nếu EOF, timeout, header hoặc JSON sai.
-- **`BINARY_BITFIELD_TAG = 0x02`**: `send_msg` gửi `BITFIELD` theo frame **`[4B length][0x02][4B tổng số mảnh][1 bit/mảnh]`** (mảnh 0 là bit cao nhất của byte đầu, bit thừa bằng 0); `recv_msg` trả lại danh sách `bool`. Frame sai độ dài, có bit thừa khác 0 hoặc vượt `MAX_PIECES` (1.048.576 mảnh) bị từ chối. Vẫn đọc được `BITFIELD` JSON của bản cũ, nhưng bản cũ không đọc được frame `0x02` nên không tải được từ bản mới qua TCP trực tiếp và relay.
+- **`encode_message_body()`** & **`decode_message_body()`**: Đóng gói và đọc nội dung thông điệp (phần sau 4 byte độ dài). `send_msg`/`recv_msg` và kênh mã hóa `SecureChannel` (`protocol/secure.py`) dùng chung hai hàm này, nên `PIECE` và `BITFIELD` có cùng định dạng ở cả hai kênh.
+- **`BINARY_BITFIELD_TAG = 0x02`**: `send_msg` gửi `BITFIELD` theo frame **`[4B length][0x02][4B tổng số mảnh][1 bit/mảnh]`** (mảnh 0 là bit cao nhất của byte đầu, bit thừa bằng 0); `recv_msg` trả lại danh sách `bool`. Frame sai độ dài, có bit thừa khác 0 hoặc vượt `MAX_PIECES` (1.048.576 mảnh) bị từ chối. Sau khi bắt tay, frame này đi trong kênh mã hóa. Vẫn đọc được `BITFIELD` JSON, nhưng bản cũ không đọc được frame `0x02` nên các máy cần cập nhật cùng lúc.
 - **`pack_bitfield()`** & **`unpack_bitfield()`**: Nén và giải nén danh sách `bool` thành 1 bit/mảnh.
 
 ### 1.2. Danh sách Message Builders
@@ -59,7 +60,7 @@ File: [protocol/messages.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-shari
 
 ### 2.1. Module Metainfo File (`storage/metainfo.py`)
 
-- **`choose_piece_length(file_size) -> int`**: Chọn kích thước mảnh theo dung lượng file: đến 256 MiB dùng 256 KiB, đến 1 GiB dùng 512 KiB, lớn hơn dùng 1 MiB.
+- **`choose_piece_length(file_size) -> int`**: Chọn kích thước mảnh theo dung lượng file: đến 256 MiB dùng 256 KiB, đến 1 GiB dùng 512 KiB, lớn hơn dùng 1 MiB. Với thư mục, tính theo tổng dung lượng các tệp.
 - **`create_metainfo(file_path, piece_length=None, tracker_url) -> dict`**: Đọc file gốc, chia thành các mảnh (tự chọn kích thước nếu `piece_length` để trống), tính mã băm SHA-256 từng mảnh và mã băm định danh duy nhất `info_hash` cho file.
 - **`save_metainfo()`** & **`load_metainfo()`**: Đọc/ghi file `.meta.json`.
 
@@ -249,3 +250,10 @@ sequenceDiagram
   - **Fast Retransmit**: gửi lại ngay `cum_ack` khi SACK xác nhận `>= 3` gói sau lỗ, cooldown lặp lại `max(0.05, srtt or 0.05)`.
   - **AIMD `cwnd` & pacing**: bắt đầu từ `min(16, window)` tăng tới `window`; khi mất gói giảm `× 0.7` (sàn `8`), tối đa 1 lần giảm mỗi RTT. Pacing nhẹ theo chùm tối đa 4 gói, quét timeout mỗi `20 ms`.
 - **Quản lý hole punching (`HolePunchManager`)**: Cache kết quả phân giải DNS STUN trong `_keepalive_loop` và tách riêng `_punch_lock` để không giữ `_socket_lock` suốt 5 giây chạy `punch()`.
+
+---
+
+## SƠ ĐỒ TRỰC QUAN HÓA KIẾN TRÚC & CODEBASE
+
+- **Sơ đồ kiến trúc tổng thể (Archify)**: [architecture.html](architecture.html) — sơ đồ tương tác kèm trích dẫn mã nguồn, ranh giới tiến trình và luồng fallback 3 tầng (`Direct TCP` → `UDP Hole Punch` → `TCP Relay`).
+- **Bản đồ mặt bằng codebase (Floorplan)**: [floorplan.html](floorplan.html) — bản đồ tương tác 61 file mã nguồn, quan hệ import/RPC, 3 luồng xử lý chính và tour hướng dẫn (mở trực tiếp bằng trình duyệt).
