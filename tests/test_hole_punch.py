@@ -212,6 +212,95 @@ class TestHolePunch(unittest.TestCase):
             finally:
                 mgr.close()
 
+    def test_last_packet_time_is_kept_until_endpoint_is_forgotten(self):
+        socks = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(3)]
+        for sock in socks:
+            sock.bind(("127.0.0.1", 0))
+        (sock_a, sock_b, stranger), ports = socks, [sock.getsockname()[1] for sock in socks]
+        mgr_a, mgr_b = HolePunchManager("peer_A", ports[0]), HolePunchManager("peer_B", ports[1])
+        mgr_a.set_socket(sock_a)
+        mgr_b.set_socket(sock_b)
+        try:
+            self.assertEqual(mgr_a.last_heard("peer_B"), float("-inf"))
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pool.submit(mgr_b.handle_punch_signal,
+                            {"peer_id": "peer_A", "ip": "127.0.0.1", "udp_port": ports[0]})
+                self.assertTrue(mgr_a.handle_punch_signal(
+                    {"peer_id": "peer_B", "ip": "127.0.0.1", "udp_port": ports[1]})["udp_success"])
+            time.sleep(0.1)  # nhận nốt các gói probe/ACK còn sót
+            punched = mgr_a.last_heard("peer_B")
+            self.assertLess(time.monotonic() - punched, 2.0)
+            stranger.sendto(b"data", ("127.0.0.1", ports[0]))
+            time.sleep(0.1)
+            self.assertEqual(mgr_a.last_heard("peer_B"), punched)
+            sock_b.sendto(b"data", ("127.0.0.1", ports[0]))
+            time.sleep(0.1)
+            self.assertGreater(mgr_a.last_heard("peer_B"), punched)
+            mgr_a.forget_endpoint("peer_B")
+            self.assertIsNone(mgr_a.get_endpoint("peer_B"))
+            self.assertEqual(mgr_a.last_heard("peer_B"), float("-inf"))
+            mgr_a.forget_endpoint("peer_B")  # gọi thừa không lỗi
+        finally:
+            mgr_a.close()
+            mgr_b.close()
+            stranger.close()
+
+    def test_receive_loop_survives_port_unreachable(self):
+        """Windows báo ICMP port unreachable bằng ConnectionResetError ngay ở recvfrom."""
+        class WindowsSocket:
+            def __init__(self):
+                self.received = [ConnectionResetError(10054, "reset"),
+                                 (build_punch_packet(PROBE_PREFIX, "peer_B", new_keypair()[1]),
+                                  ("127.0.0.1", 5000))]
+                self.sent = []
+
+            def recvfrom(self, _size):
+                if not self.received:
+                    time.sleep(0.01)
+                    raise socket.timeout
+                item = self.received.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+            def sendto(self, data, address):
+                self.sent.append((data, address))
+
+            def settimeout(self, _seconds):
+                pass
+
+            def fileno(self):
+                return 3
+
+            def close(self):
+                pass
+
+        sock, mgr = WindowsSocket(), HolePunchManager("peer_A", 0)
+        mgr.set_socket(sock)
+        try:
+            time.sleep(0.3)
+            self.assertEqual(sock.sent, [(build_punch_packet(ACK_PREFIX, "peer_A", mgr.udp_pubkey),
+                                         ("127.0.0.1", 5000))])
+        finally:
+            mgr.close()
+
+    def test_punching_again_continues_the_same_encrypted_session(self):
+        """Khóa hai bên không đổi: đếm lại từ 0 là dùng lại nonce AES-GCM, và bên kia bỏ gói vì tưởng phát lại."""
+        a, b, addr = HolePunchManager("a", 0), HolePunchManager("b", 0), ("127.0.0.1", 5000)
+        header = bytes(21)
+        self.assertTrue(a._store_session("b", addr, b.udp_pubkey) and b._store_session("a", addr, a.udp_pubkey))
+        first = [a.get_session(addr).seal(header, b"x") for _ in range(1500)]
+        for body in first:
+            b.get_session(addr).open(header, body)
+        a.forget_endpoint("b")
+        self.assertIsNone(a.get_session(addr))
+        a._store_session("b", ("127.0.0.1", 5001), b.udp_pubkey)  # chỉ một bên đục lại
+        again = a.get_session(("127.0.0.1", 5001)).seal(header, b"y")
+        self.assertEqual(int.from_bytes(again[:8], "big"), len(first))
+        self.assertEqual(b.get_session(addr).open(header, again), b"y")
+        a._store_session("b", addr, new_keypair()[1])  # máy kia mở lại app: khóa mới, phiên mới
+        self.assertEqual(a.get_session(addr).seal(header, b"z")[:8], bytes(8))
+
     def test_client_keeps_stun_socket_until_stop(self):
         client = P2PClient(peer_id="socket-owner", listen_port=0)
 

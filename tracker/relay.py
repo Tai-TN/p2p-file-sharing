@@ -12,7 +12,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Optional
 
-from protocol.messages import MessageType, enable_tcp_nodelay, send_msg
+from protocol.messages import RELAY_FULL_REASON, MessageType, enable_tcp_nodelay, send_msg
 
 from .stats import ByteMeter
 
@@ -123,7 +123,7 @@ class RelayManager:
                 self._sessions[session.session_id] = session
         if rejected:
             self._count("rejected")
-            self._error(sock, "Relay đã đạt giới hạn phiên")
+            self._error(sock, RELAY_FULL_REASON)
             return
         try:
             invite = {

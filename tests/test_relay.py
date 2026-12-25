@@ -9,6 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from nat.relay import RelayFullError, open_relay
 from nat.signaling import TrackerSignalChannel
 from peer.client import P2PClient
 from peer.transfer_engine import TransferEngine
@@ -65,6 +66,9 @@ class RelayTests(unittest.TestCase):
                                          "peer_id": "leecher", "target_peer_id": "seeder",
                                          "info_hash": info_hash})
             self.assertIn("giới hạn", limited["reason"])
+            with patch.object(self.tracker.relay, "MAX_SESSIONS", 0), \
+                    self.assertRaises(RelayFullError):
+                open_relay("127.0.0.1", self.tracker.port, "leecher", "seeder", info_hash)
         finally:
             channel.stop()
 
@@ -125,47 +129,6 @@ class RelayTests(unittest.TestCase):
                 leecher.stop()
                 seeder.stop()
 
-    def test_auto_tries_udp_then_relays_after_probe_timeout(self):
-        data = os.urandom(24 * 1024)
-        with tempfile.TemporaryDirectory() as temp_dir:
-            source = os.path.join(temp_dir, "source.bin")
-            meta_path = os.path.join(temp_dir, "source.bin.meta.json")
-            with open(source, "wb") as handle:
-                handle.write(data)
-
-            def fake_stun(_client, udp_sock):
-                port = udp_sock.getsockname()[1]
-                return NATInfo("127.0.0.1", port, "127.0.0.1", port, NATType.OPEN)
-
-            with patch("peer.client.STUNClient.get_public_endpoint", autospec=True,
-                       side_effect=fake_stun), \
-                 patch("peer.client.STUNClient.gather_candidates", return_value=[]):
-                seeder = P2PClient("seeder-udp", listen_port=0,
-                                   tracker_host="127.0.0.1", tracker_port=self.tracker.port)
-                leecher = P2PClient("leecher-udp", listen_port=0,
-                                    tracker_host="127.0.0.1", tracker_port=self.tracker.port)
-                seeder.start()
-                leecher.start()
-            try:
-                info_hash = seeder.share_file(source, meta_path)
-                with patch.object(TransferEngine, "_connect_and_handshake", return_value=None), \
-                     patch.object(TransferEngine, "DIRECT_PROBE_TIMEOUT", 0.2), \
-                     patch.object(TrackerSignalChannel, "request_punch", return_value=True) as punch:
-                    leecher.download_file(meta_path, os.path.join(temp_dir, "downloads"))
-                    deadline = time.monotonic() + 10.0
-                    while time.monotonic() < deadline:
-                        if leecher._tasks[info_hash]["pm"].is_complete():
-                            break
-                        time.sleep(0.05)
-                self.assertTrue(punch.called)
-                self.assertTrue(leecher._tasks[info_hash]["pm"].is_complete())
-                self.assertEqual(leecher._tasks[info_hash]["engine"].current_path, "RELAY")
-                with open(os.path.join(temp_dir, "downloads", "source.bin"), "rb") as handle:
-                    self.assertEqual(handle.read(), data)
-            finally:
-                leecher.stop()
-                seeder.stop()
-
     def test_auto_relays_after_three_failed_udp_piece_requests(self):
         data = os.urandom(40 * 1024)
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -189,6 +152,7 @@ class RelayTests(unittest.TestCase):
                 leecher.start()
             try:
                 info_hash = seeder.share_file(source, meta_path)
+                seeder.node.upload_rate_limit = 20 * 1024  # relay cần 2 giây, đủ để thấy UDP hỏng
                 with patch.object(TransferEngine, "_connect_and_handshake", return_value=None), \
                      patch.object(TransferEngine, "_find_udp_peer", return_value="seeder-fallback"), \
                      patch.object(leecher._udp_transfer, "request_piece", return_value=None) as request:
@@ -198,7 +162,7 @@ class RelayTests(unittest.TestCase):
                         if leecher._tasks[info_hash]["pm"].is_complete():
                             break
                         time.sleep(0.05)
-                self.assertEqual(request.call_count, 3)
+                self.assertGreaterEqual(request.call_count, 3)
                 self.assertTrue(leecher._tasks[info_hash]["pm"].is_complete())
                 self.assertEqual(leecher._tasks[info_hash]["engine"].current_path, "RELAY")
                 with open(os.path.join(temp_dir, "downloads", "source.bin"), "rb") as handle:

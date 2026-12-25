@@ -2,6 +2,7 @@
 
 Giao thức UDP trực tiếp: gói dữ liệu 1200 byte, xác nhận gộp SACK 256-bit,
 Adaptive RTO (Jacobson/Karels), Fast Retransmit, AIMD và pacing theo chùm 4 gói.
+Cửa sổ gửi tự dò theo đường truyền và được nhớ cho từng peer, người dùng không phải chỉnh.
 Mỗi mảnh chỉ được công nhận sau SHA-256 ở PieceManager.
 
 Mã hóa (tài liệu thiết kế, mục 5): mọi gói (REQUEST, DATA, ACK, NAK, SACK) được mã hóa
@@ -28,7 +29,7 @@ HEADER = struct.Struct("!4sB8sII")
 SACK_STRUCT = struct.Struct("!I4Q")
 SACK_MASK_BITS = 256
 CHUNK_SIZE = 1200
-WINDOW = 64
+WINDOW = 256
 MIN_WINDOW = 16
 MAX_WINDOW = 256
 PIECE_TIMEOUT = 30.0
@@ -107,7 +108,7 @@ class UDPTransfer:
         Args:
             manager: ``HolePunchManager`` cung cấp socket UDP và endpoint đã xác thực.
             piece_provider: Hàm tra cứu ``PieceManager`` theo ``info_hash``.
-            window: Giới hạn cửa sổ gửi tối đa cho mỗi mảnh (``MIN_WINDOW..MAX_WINDOW``).
+            window: Trần cửa sổ gửi cho mỗi mảnh (``MIN_WINDOW..MAX_WINDOW``); mức thực tế tự dò.
 
         Returns:
             None.
@@ -121,6 +122,8 @@ class UDPTransfer:
         self._uploads: dict[bytes, _UploadSession] = {}
         self._upload_threads: set[threading.Thread] = set()
         self._completed: dict[bytes, _CompletedDownload] = {}
+        # addr -> (cwnd, ssthresh, srtt, rttvar, rto) của mảnh gửi trọn gần nhất, để mảnh sau khỏi dò lại.
+        self._path_state: dict[tuple, tuple[float, float, float, float, float]] = {}
         self._bad_packet_log: dict[tuple, float] = {}  # địa chỉ -> lần ghi log gần nhất
         self._lock = threading.Lock()
         self._closed = threading.Event()
@@ -363,6 +366,14 @@ class UDPTransfer:
                     pass
         elif kind == DATA and completed and addr == completed.addr and piece == completed.piece:
             self._send(SACK, nonce, piece, seq, _pack_sack(completed.chunks, set()), addr)
+        elif kind == DATA and not download and self.manager.has_endpoint(addr):
+            # Phiên đã bỏ (tạm dừng, hết giờ): báo bên gửi dừng, nếu không nó giữ chỗ tới 30 giây.
+            self._send(NAK, nonce, piece, seq, b"", addr)
+        elif kind == NAK and upload and addr == upload.addr and piece == upload.piece:
+            try:
+                upload.acks.put_nowait((NAK, seq, None))
+            except queue.Full:
+                pass  # gói DATA kế tiếp sẽ lại nhận NAK
 
     def _handle_request(self, nonce: bytes, piece: int, payload: bytes,
                         addr: tuple) -> None:
@@ -428,12 +439,19 @@ class UDPTransfer:
         cwnd = float(min(16, self.window))
         ssthresh = float(self.window)
         last_loss_at = -1e9
-        last_rtx_at: dict[int, float] = {}
+        round_started = -1e9
+        round_losses = 0
+        backed_off_at = -1e9
+        old_rto = 0.0
+        with self._lock:
+            if addr in self._path_state:
+                cwnd, ssthresh, srtt, rttvar, rto = self._path_state[addr]
 
         # perf_counter thay cho monotonic: trên Windows monotonic chỉ nhảy theo bước ~15,6 ms
         # nên RTT trong LAN/localhost luôn đo ra 0.
         def _record_rtt(sent_at: float, now_ts: float) -> None:
-            # Ước lượng RTO theo Jacobson/Karels, giới hạn trong [0.08s, 1.5s].
+            # Ước lượng RTO theo Jacobson/Karels, giới hạn trong [0.08s, 1.5s]. Cộng 30 ms vì bên nhận
+            # gom SACK 15 ms, timer thô của Windows còn làm trễ thêm chừng đó.
             nonlocal srtt, rttvar, rto
             sample = max(0.0, now_ts - sent_at)
             rtt_samples.append(sample * 1000.0)
@@ -443,13 +461,19 @@ class UDPTransfer:
             else:
                 rttvar = 0.75 * rttvar + 0.25 * abs(srtt - sample)
                 srtt = 0.875 * srtt + 0.125 * sample
-            rto = min(1.5, max(0.08, srtt + 4.0 * rttvar))
+            rto = min(1.5, max(0.08, srtt + 4.0 * rttvar + 0.03))
 
-        def _on_loss(now_ts: float) -> None:
-            # Giảm cwnd × 0.7 (tối thiểu 8), giới hạn tối đa 1 lần cắt mỗi RTT.
-            nonlocal cwnd, ssthresh, last_loss_at
-            cooldown = max(srtt or 0.05, 0.05)
-            if now_ts - last_loss_at >= cooldown:
+        def _on_loss(sent_at: float, now_ts: float) -> None:
+            # Gọi một lần cho mỗi gói, ở lần mất đầu tiên. Mất lẻ tẻ là nhiễu: chỉ khi một vòng RTT mất quá
+            # 2% cửa sổ mới coi là nghẽn và giảm cwnd × 0.7 (tối thiểu 8). Gói gửi trước lần giảm gần nhất
+            # thuộc cùng sự cố đó nên bỏ qua, nhờ vậy mỗi RTT chỉ giảm tối đa 1 lần.
+            nonlocal cwnd, ssthresh, last_loss_at, round_started, round_losses
+            if sent_at <= last_loss_at:
+                return
+            if now_ts - round_started >= (srtt or 0.05):
+                round_started, round_losses = now_ts, 0
+            round_losses += 1
+            if round_losses > max(1.0, cwnd * 0.02):
                 ssthresh = max(8.0, cwnd * 0.7)
                 cwnd = ssthresh
                 last_loss_at = now_ts
@@ -463,8 +487,9 @@ class UDPTransfer:
             total_packets = len(chunks)
             pending: dict[int, float] = {}
             next_seq = 0
-            last_timeout_scan = time.perf_counter()
-            deadline = last_timeout_scan + PIECE_TIMEOUT
+            overslept = 0.0
+            # perf_counter: time.monotonic() của Windows trước Python 3.13 nhảy từng bước 15,6 ms, quá thô.
+            deadline = time.perf_counter() + PIECE_TIMEOUT
             while (not self._closed.is_set() and len(confirmed) < total_packets
                    and time.perf_counter() < deadline):
                 sent_in_burst = 0
@@ -479,7 +504,12 @@ class UDPTransfer:
                 if sent_in_burst > 0 and len(pending) >= 4 and acks.empty():
                     # Pacing nhẹ theo đúng số gói vừa gửi để tránh dồn burst làm tràn bộ đệm NAT.
                     pace = min(0.005, max(0.0005, (srtt or 0.02) / max(cwnd, 8.0) * sent_in_burst))
-                    time.sleep(pace)
+                    # Hệ điều hành có thể đánh thức muộn (Windows đời cũ tới 15,6 ms): ngủ lố bao nhiêu thì
+                    # trừ vào các lần nghỉ sau bấy nhiêu.
+                    pause = pace - overslept
+                    slept_from = time.perf_counter()
+                    time.sleep(max(0.0, pause))
+                    overslept = min(0.03, time.perf_counter() - slept_from - pause)
 
                 # Rút toàn bộ hàng đợi ACK/SACK mỗi vòng; chỉ chặn tối đa 15ms khi hết hạn ngạch gửi.
                 items = []
@@ -497,6 +527,8 @@ class UDPTransfer:
 
                 now = time.perf_counter()
                 for kind, ack_seq, sack_data in items:
+                    if kind == NAK:
+                        return
                     newly_acked = 0
                     if kind == ACK:
                         if ack_seq in pending:
@@ -534,41 +566,42 @@ class UDPTransfer:
                             if sample_seq is not None:
                                 _record_rtt(newly_confirmed[sample_seq], now)
 
-                        # Fast Retransmit khi SACK báo >= 3 gói đã tới sau cum_ack (chờ ít nhất 1 RTT khi lặp).
-                        sacked_beyond = sum(w.bit_count() for w in words)
-                        rtx_cooldown = max(0.05, srtt or 0.05)
-                        if (sacked_beyond >= 3 and cum_ack in pending
-                                and now - last_rtx_at.get(cum_ack, -1e9) >= rtx_cooldown):
-                            if not self._send(DATA, nonce, piece, cum_ack, chunks[cum_ack], addr):
-                                return
-                            retransmissions += 1
-                            retransmitted.add(cum_ack)
-                            pending[cum_ack] = now
-                            last_rtx_at[cum_ack] = now
-                            _on_loss(now)
+                    if newly_acked > 0 and next_seq < total_packets:
+                        # AIMD: tăng nhanh tới ssthresh rồi tăng tuyến tính 1 gói/RTT. Hết gói để gửi thì
+                        # cửa sổ không còn bị dùng hết, tăng tiếp là tăng khống.
+                        cwnd += newly_acked if cwnd < ssthresh else newly_acked / max(cwnd, 1.0)
+                        # RTT tới 0,5 giây là đường gửi chậm đang dồn hàng đợi dài: cửa sổ quá 64 gói không
+                        # nhanh hơn, chỉ trễ thêm và làm gói bị tưởng là mất.
+                        cwnd = min(cwnd, float(self.window if (srtt or 0.0) < 0.5 else min(64, self.window)))
 
-                    if newly_acked > 0:
-                        # AIMD: tăng nhanh tới ssthresh rồi tăng tuyến tính 1 gói/RTT.
-                        if cwnd < ssthresh:
-                            cwnd = min(float(self.window), cwnd + newly_acked)
-                        else:
-                            cwnd = min(float(self.window), cwnd + newly_acked / max(cwnd, 1.0))
-
-                now = time.perf_counter()
-                if now - last_timeout_scan >= 0.02:
-                    last_timeout_scan = now
-                    timed_out = False
-                    for pseq, sent_at in list(pending.items()):
-                        if now - sent_at >= rto:
-                            if not self._send(DATA, nonce, piece, pseq, chunks[pseq], addr):
-                                return
-                            retransmissions += 1
-                            retransmitted.add(pseq)
-                            pending[pseq] = now
-                            last_rtx_at[pseq] = now
-                            timed_out = True
-                    if timed_out:
-                        _on_loss(now)
+                if items or not can_send:
+                    # Fast Retransmit: SACK vừa về cho thấy gói gửi sau nó từ 3 bậc đã tới nơi thì coi là mất.
+                    # Gửi lại rồi mà SACK vẫn báo thiếu thì chờ ít nhất 1 RTT mới gửi nữa.
+                    newest = max(confirmed, default=-1) if items else -1
+                    rtx_cooldown = max(0.05, srtt or 0.05)
+                    lost = {pseq for pseq, sent_at in pending.items() if pseq <= newest - 3
+                            and (pseq not in retransmitted or now - sent_at >= rtx_cooldown)}
+                    # Gói nằm xa hơn tầm báo của SACK (256 gói sau chỗ thiếu đầu tiên) có thể đã tới nơi mà bên
+                    # nhận chưa báo được, nên chưa tính là quá hạn.
+                    reach = min(pending, default=0) + SACK_MASK_BITS
+                    # Gói gửi trước lần giãn RTO gần nhất vẫn theo hạn cũ, không phải chờ gấp đôi.
+                    expired = {pseq for pseq, sent_at in pending.items()
+                               if now - sent_at >= (rto if sent_at >= backed_off_at else old_rto)
+                               and pseq <= reach}
+                    if expired and now - backed_off_at >= rto:
+                        # Quá hạn nghĩa là mạng đang ngắt, hoặc RTT vừa vọt quá RTO. Gói đã gửi lại không cho
+                        # mẫu RTT, nên phải giãn RTO gấp đôi tới khi có gói về kịp để đo lại. Các gói cùng
+                        # quá hạn một đợt chỉ tính một lần.
+                        backed_off_at, old_rto = now, rto
+                        rto = min(1.5, rto * 2.0)
+                    for pseq in sorted(lost | expired):
+                        if not self._send(DATA, nonce, piece, pseq, chunks[pseq], addr):
+                            return
+                        if pseq not in retransmitted:
+                            _on_loss(pending[pseq], now)
+                        retransmissions += 1
+                        retransmitted.add(pseq)
+                        pending[pseq] = now
         finally:
             if total_packets:
                 stats = {"piece": piece, "peer": f"{addr[0]}:{addr[1]}",
@@ -584,6 +617,7 @@ class UDPTransfer:
                 peak = f"{stats['rtt_max_ms']:.1f}" if rtt_samples else "n/a"
                 print(f"[UDP upload] peer={stats['peer']} piece={piece} "
                       f"ACK={len(confirmed)}/{total_packets} gửi_lại={retransmissions} "
+                      f"cửa_sổ={int(cwnd)} "
                       f"RTT_mẫu={len(rtt_samples)} RTT_TB={avg}ms RTT_cao={peak}ms")
                 if self.on_upload_stats is not None:
                     try:
@@ -591,5 +625,10 @@ class UDPTransfer:
                     except Exception:
                         pass
             with self._lock:
+                self._path_state.pop(addr, None)
+                if len(confirmed) == total_packets and srtt is not None:
+                    if len(self._path_state) >= 128:
+                        self._path_state.pop(next(iter(self._path_state)))
+                    self._path_state[addr] = (cwnd, ssthresh, srtt, rttvar, rto)
                 self._uploads.pop(nonce, None)
                 self._upload_threads.discard(threading.current_thread())

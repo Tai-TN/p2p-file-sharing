@@ -238,6 +238,11 @@ class PeerSelector:
             if state is not None:
                 self._release_request(state)
 
+    def forget_peer(self, peer_id: str) -> None:
+        """Xóa số đo và thời gian phạt của peer, dùng khi đường truyền tới peer được lập lại từ đầu."""
+        with self._lock:
+            self._states.pop(peer_id, None)
+
     def get_peer_stats(self, peer_id: str) -> PeerState:
         """Trả về bản sao state để log, chẩn đoán và kiểm thử."""
         with self._lock:

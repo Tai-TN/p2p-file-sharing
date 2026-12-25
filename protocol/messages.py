@@ -5,6 +5,8 @@ from enum import Enum
 from typing import Dict, Any, List, Optional
 
 MAX_MESSAGE_BYTES = 2 * 1024 * 1024
+# Lý do RELAY_ERROR khi hết chỗ; bên tải dựa vào đúng chuỗi này để chờ thay vì báo hỏng.
+RELAY_FULL_REASON = "Relay đã đạt giới hạn phiên"
 BINARY_PIECE_TAG = 0x01
 # Định dạng frame PIECE nhị phân: [4B msg_len][1B tag=0x01][4B piece_index][raw bytes]
 _BINARY_PIECE_HEADER = struct.Struct(">IBI")

@@ -288,6 +288,11 @@ class SignalHub:
                 return True
         return False
 
+    def update_endpoint(self, ip: str, udp_port: int, candidates: list) -> None:
+        """Máy vừa đổi mạng: đăng ký lại địa chỉ mới với mọi tracker (không chờ mạng)."""
+        for channel in self.channels().values():
+            channel.update_endpoint(ip, udp_port, candidates)
+
     def stop(self) -> None:
         with self._lock:
             self._stopped = True
