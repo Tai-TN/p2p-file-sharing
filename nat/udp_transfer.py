@@ -3,6 +3,11 @@
 Giao thức UDP trực tiếp: gói dữ liệu 1200 byte, xác nhận gộp SACK 256-bit,
 Adaptive RTO (Jacobson/Karels), Fast Retransmit, AIMD và pacing theo chùm 4 gói.
 Mỗi mảnh chỉ được công nhận sau SHA-256 ở PieceManager.
+
+Mã hóa (tài liệu thiết kế, mục 5): mọi gói (REQUEST, DATA, ACK, NAK, SACK) được mã hóa
+bằng khóa phiên ``UdpSession`` lấy từ ``HolePunchManager`` theo địa chỉ bên kia.
+Gói trên mạng = phần đầu 21 byte (để rõ, làm AAD) + bộ đếm 8 byte + bản mã + thẻ 16 byte.
+Gói từ địa chỉ chưa có khóa phiên, gói bị sửa hoặc bị phát lại đều bị bỏ, không trả lời.
 """
 
 from dataclasses import dataclass
@@ -13,6 +18,8 @@ import struct
 import threading
 import time
 from typing import Callable, Optional, Tuple
+
+from protocol.secure import UDP_OVERHEAD
 
 
 MAGIC = b"P2PF"
@@ -28,6 +35,7 @@ PIECE_TIMEOUT = 30.0
 MAX_UPLOADS_PER_PEER = 4
 MAX_TOTAL_UPLOADS = 16
 REQUEST_RETRY_INTERVAL = 0.25
+BAD_PACKET_LOG_INTERVAL = 10.0
 
 
 @dataclass
@@ -113,6 +121,7 @@ class UDPTransfer:
         self._uploads: dict[bytes, _UploadSession] = {}
         self._upload_threads: set[threading.Thread] = set()
         self._completed: dict[bytes, _CompletedDownload] = {}
+        self._bad_packet_log: dict[tuple, float] = {}  # địa chỉ -> lần ghi log gần nhất
         self._lock = threading.Lock()
         self._closed = threading.Event()
         self.on_upload_stats = None
@@ -149,16 +158,30 @@ class UDPTransfer:
             addr: Địa chỉ ``(ip, port)`` đích.
 
         Returns:
-            ``True`` nếu gửi thành công, ``False`` nếu socket đóng hoặc lỗi OS.
+            ``True`` nếu gửi thành công, ``False`` nếu socket đóng, chưa có khóa phiên
+            với ``addr`` hoặc lỗi OS.
         """
         sock = self.manager._shared_socket
-        if sock is None or self._closed.is_set():
+        session = self.manager.get_session(addr)
+        if sock is None or session is None or self._closed.is_set():
             return False
+        header = HEADER.pack(MAGIC, kind, nonce, piece, seq)
         try:
-            sock.sendto(HEADER.pack(MAGIC, kind, nonce, piece, seq) + payload, addr)
+            sock.sendto(header + session.seal(header, payload), addr)
             return True
-        except OSError:
+        except (OSError, ValueError):
             return False
+
+    def _log_bad_packet(self, addr: tuple, reason: str) -> None:
+        """Ghi log gói bị bỏ, tối đa một dòng mỗi 10 giây cho mỗi địa chỉ."""
+        now = time.monotonic()
+        with self._lock:
+            if now - self._bad_packet_log.get(addr, -BAD_PACKET_LOG_INTERVAL) < BAD_PACKET_LOG_INTERVAL:
+                return
+            if len(self._bad_packet_log) >= 256:
+                self._bad_packet_log.clear()
+            self._bad_packet_log[addr] = now
+        print(f"[UDP] Bỏ gói từ {addr[0]}:{addr[1]}: {reason}")
 
     def request_piece(self, peer_id: str, info_hash: str, piece_index: int,
                       expected_length: int, timeout: float = PIECE_TIMEOUT,
@@ -298,12 +321,19 @@ class UDPTransfer:
         Returns:
             None.
         """
-        if len(data) < HEADER.size or len(data) > HEADER.size + CHUNK_SIZE:
+        if not HEADER.size + UDP_OVERHEAD <= len(data) <= HEADER.size + UDP_OVERHEAD + CHUNK_SIZE:
             return
         magic, kind, nonce, piece, seq = HEADER.unpack_from(data)
         if magic != MAGIC or self._closed.is_set():
             return
-        payload = data[HEADER.size:]
+        session = self.manager.get_session(addr)
+        if session is None:
+            return  # chưa đục lỗ thành công với địa chỉ này: không có khóa
+        try:
+            payload = session.open(data[:HEADER.size], data[HEADER.size:])
+        except ValueError as exc:
+            self._log_bad_packet(addr, str(exc))
+            return
         if kind == REQUEST:
             self._handle_request(nonce, piece, payload, addr)
             return
@@ -347,7 +377,7 @@ class UDPTransfer:
         Returns:
             None.
         """
-        if len(payload) != 32 or not self.manager.has_endpoint(addr):
+        if len(payload) != 32 or self.manager.get_session(addr) is None:
             return
         pm = self.piece_provider(payload.hex())
         if pm is None or not isinstance(piece, int) or piece >= pm.num_pieces:
@@ -398,6 +428,8 @@ class UDPTransfer:
         last_loss_at = -1e9
         last_rtx_at: dict[int, float] = {}
 
+        # perf_counter thay cho monotonic: trên Windows monotonic chỉ nhảy theo bước ~15,6 ms
+        # nên RTT trong LAN/localhost luôn đo ra 0.
         def _record_rtt(sent_at: float, now_ts: float) -> None:
             # Ước lượng RTO theo Jacobson/Karels, giới hạn trong [0.08s, 1.5s].
             nonlocal srtt, rttvar, rto
@@ -429,17 +461,17 @@ class UDPTransfer:
             total_packets = len(chunks)
             pending: dict[int, float] = {}
             next_seq = 0
-            last_timeout_scan = time.monotonic()
+            last_timeout_scan = time.perf_counter()
             deadline = last_timeout_scan + PIECE_TIMEOUT
             while (not self._closed.is_set() and len(confirmed) < total_packets
-                   and time.monotonic() < deadline):
+                   and time.perf_counter() < deadline):
                 sent_in_burst = 0
                 while (next_seq < total_packets
                        and len(pending) < int(cwnd)
                        and sent_in_burst < 4):
                     if not self._send(DATA, nonce, piece, next_seq, chunks[next_seq], addr):
                         return
-                    pending[next_seq] = time.monotonic()
+                    pending[next_seq] = time.perf_counter()
                     next_seq += 1
                     sent_in_burst += 1
                 if sent_in_burst > 0 and len(pending) >= 4 and acks.empty():
@@ -461,7 +493,7 @@ class UDPTransfer:
                     except queue.Empty:
                         break
 
-                now = time.monotonic()
+                now = time.perf_counter()
                 for kind, ack_seq, sack_data in items:
                     newly_acked = 0
                     if kind == ACK:
@@ -520,7 +552,7 @@ class UDPTransfer:
                         else:
                             cwnd = min(float(self.window), cwnd + newly_acked / max(cwnd, 1.0))
 
-                now = time.monotonic()
+                now = time.perf_counter()
                 if now - last_timeout_scan >= 0.02:
                     last_timeout_scan = now
                     timed_out = False

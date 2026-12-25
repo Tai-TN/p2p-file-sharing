@@ -8,6 +8,7 @@ from typing import Any, Dict, List
 DEFAULTS: Dict[str, Any] = {
     "tracker_host": "32.236.238.77",
     "tracker_port": 8000,
+    "backup_trackers": "",    # Tracker dự phòng "host:port, host:port"; rỗng = không có
     "listen_port": 6881,
     "peer_name": "",          # Rỗng → tự sinh peer_XXXX ở lần chạy đầu
     "download_dir": "",       # Rỗng → <thư mục dữ liệu>/downloads
@@ -21,12 +22,13 @@ DEFAULTS: Dict[str, Any] = {
 }
 
 # Các khóa cần khởi động lại app mới có hiệu lực (do PeerNode / engine đã tạo sẵn).
-RESTART_KEYS = {"tracker_host", "tracker_port", "listen_port", "peer_name",
+RESTART_KEYS = {"tracker_host", "tracker_port", "backup_trackers", "listen_port", "peer_name",
                 "max_workers", "regular_slots", "optimistic_slots", "choking_interval"}
 
 LABELS = {
     "tracker_host": "Địa chỉ tracker",
     "tracker_port": "Cổng tracker",
+    "backup_trackers": "Tracker dự phòng",
     "listen_port": "Cổng lắng nghe",
     "peer_name": "Tên peer",
     "download_dir": "Thư mục lưu file tải về",
@@ -111,6 +113,10 @@ class AppConfig:
                 clean[key] = num
             elif key == "auto_resume":
                 clean[key] = bool(value)
+            elif key == "backup_trackers":
+                # Có thể để trống; nếu có thì mỗi mục phải dạng địa_chỉ:cổng.
+                from peer.tracker_pool import format_tracker, parse_tracker_list
+                clean[key] = ", ".join(format_tracker(t) for t in parse_tracker_list(value))
             else:
                 text = str(value or "").strip()
                 if not text:

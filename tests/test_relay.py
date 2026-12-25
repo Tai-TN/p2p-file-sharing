@@ -22,6 +22,7 @@ from protocol.messages import (
     recv_msg,
     send_msg,
 )
+from protocol.secure import SecureChannel, new_keypair
 from storage.piece_manager import PieceManager
 from tracker.tracker_server import TrackerServer
 
@@ -287,14 +288,19 @@ class RelayTests(unittest.TestCase):
         def serve():
             try:
                 server_sock.settimeout(3.0)
-                conn, _ = server_sock.accept()
-                with conn:
-                    conn.settimeout(2.0)
-                    handshake = recv_msg(conn)
-                    send_msg(conn, {
+                raw_conn, _ = server_sock.accept()
+                with raw_conn:
+                    raw_conn.settimeout(2.0)
+                    handshake = recv_msg(raw_conn)
+                    # Bắt tay có trao đổi khóa như PeerNode thật; từ BITFIELD trở đi đều mã hóa.
+                    private_key, my_pubkey = new_keypair()
+                    conn = SecureChannel(raw_conn, private_key, handshake.get("pubkey"),
+                                         handshake["info_hash"], is_initiator=False)
+                    send_msg(raw_conn, {
                         "type": MessageType.HANDSHAKE_RESPONSE.value,
                         "info_hash": handshake["info_hash"],
                         "peer_id": "fake-seeder",
+                        "pubkey": my_pubkey,
                     })
                     send_msg(conn, create_bitfield_msg([True] * len(pieces)))
 

@@ -8,7 +8,7 @@ from typing import Callable, Dict, List, Optional
 
 from protocol.auth import connect_tracker
 from protocol.messages import MessageType, create_get_peers_msg, recv_msg, send_msg
-from storage.metainfo import create_metainfo, save_metainfo, load_metainfo
+from storage.metainfo import create_metainfo, save_metainfo, load_metainfo, validate_metainfo
 from storage.piece_manager import PieceManager
 from peer.peer_node import PeerNode
 from peer.transfer_engine import TransferEngine
@@ -17,6 +17,8 @@ from nat.signaling import TrackerSignalChannel
 from nat.hole_punch import HolePunchManager
 from nat.udp_transfer import MAX_WINDOW, MIN_WINDOW, UDPTransfer, WINDOW
 from nat.relay import join_relay
+from peer.tracker_pool import (SignalHub, Tracker, format_tracker, merge_trackers,
+                               trackers_from_meta, trackers_listed_in_meta)
 
 
 def get_local_ip() -> str:
@@ -71,7 +73,8 @@ class P2PClient:
                  regular_slots: int = 2, optimistic_slots: int = 1,
                  choking_interval: float = 20.0,
                  measurement_window: float = 30.0,
-                 max_workers: int = 4):
+                 max_workers: int = 4,
+                 backup_trackers: Optional[List[Tracker]] = None):
         """Khởi tạo cấu hình và các thành phần cốt lõi của P2PClient.
 
         Args:
@@ -88,6 +91,8 @@ class P2PClient:
             choking_interval: Chu kỳ cập nhật unchoke (giây).
             measurement_window: Cửa sổ đo tốc độ peer (giây).
             max_workers: Số luồng tải song song tối đa ở chế độ TCP.
+            backup_trackers: Các tracker dự phòng ``[(host, port), ...]``; peer ANNOUNCE tới
+                tất cả và giữ kênh signal tới tất cả, nên tracker chính sập vẫn chạy được.
 
         Returns:
             None.
@@ -104,6 +109,9 @@ class P2PClient:
         self.listen_port = listen_port
         self.tracker_host = tracker_host
         self.tracker_port = tracker_port
+        # Tracker chính đứng đầu, sau đó là các tracker dự phòng (bỏ trùng).
+        self.trackers: List[Tracker] = merge_trackers([(tracker_host, tracker_port)],
+                                                      backup_trackers or [])
         self.regular_slots = regular_slots
         self.optimistic_slots = optimistic_slots
         self.choking_interval = choking_interval
@@ -123,8 +131,8 @@ class P2PClient:
         # Kết quả STUN — None trước khi start() được gọi
         self.nat_info: Optional[NATInfo] = None
 
-        # Signal channel persistent với Tracker — None cho đến khi start() thành công
-        self._signal_channel: Optional[TrackerSignalChannel] = None
+        # Kênh signal persistent tới mọi tracker (SignalHub) — None cho đến khi start()
+        self._signal_channel: Optional[SignalHub] = None
 
         # Trình quản lý đục lỗ NAT
         self._hole_punch_mgr = HolePunchManager(my_peer_id=self.peer_id, local_port=listen_port)
@@ -207,25 +215,34 @@ class P2PClient:
             print(f"  NAT type   : {self.nat_info.nat_type}")
         else:
             print(f"  Public IP  : (không lấy được — STUN thất bại)")
-        print(f"  Tracker    : {self.tracker_host}:{self.tracker_port}")
+        print(f"  Tracker    : {', '.join(format_tracker(t) for t in self.trackers)}")
 
-        # Relay cần signaling ngay cả khi UDP/STUN bị chặn.
-        self._signal_channel = TrackerSignalChannel(
-            tracker_host=self.tracker_host,
-            tracker_port=self.tracker_port,
+        # Relay cần signaling ngay cả khi UDP/STUN bị chặn. Mở kênh tới mọi tracker để
+        # tracker chính sập thì các tracker khác vẫn chuyển tiếp đục lỗ / lời mời relay.
+        self._signal_channel = SignalHub(self._make_signal_channel)
+        self._signal_channel.ensure(self.trackers, wait=True)
+        connected = self._signal_channel.connected_trackers()
+        if connected:
+            print(f"[P2PClient {self.peer_id}] Signal channel: sẵn sàng "
+                  f"({', '.join(format_tracker(t) for t in connected)})")
+        else:
+            print(f"[P2PClient {self.peer_id}] Signal channel: đang thử kết nối lại")
+
+    def _make_signal_channel(self, tracker: Tracker) -> TrackerSignalChannel:
+        """Tạo một kênh signal tới ``tracker``; lời mời relay được gắn với đúng tracker đó."""
+        channel = TrackerSignalChannel(
+            tracker_host=tracker[0],
+            tracker_port=tracker[1],
             peer_id=self.peer_id,
             ip=self.nat_info.public_ip if self.nat_info else self.my_ip,
             udp_port=self.nat_info.public_port if self.nat_info else 0,
             tcp_port=self.listen_port,
             candidates=self.udp_candidates,
         )
-        self._signal_channel.on_punch_signal = self._on_punch_signal
-        self._signal_channel.on_punch_failed = self._on_punch_failed
-        self._signal_channel.on_relay_invite = self._on_relay_invite
-        if self._signal_channel.start():
-            print(f"[P2PClient {self.peer_id}] Signal channel: sẵn sàng")
-        else:
-            print(f"[P2PClient {self.peer_id}] Signal channel: đang thử kết nối lại")
+        channel.on_punch_signal = self._on_punch_signal
+        channel.on_punch_failed = self._on_punch_failed
+        channel.on_relay_invite = lambda msg, t=tracker: self._on_relay_invite(msg, t)
+        return channel
 
     def stop(self) -> None:
         """Dừng tất cả engine, hủy đăng ký với Tracker, đóng kết nối."""
@@ -329,7 +346,9 @@ class P2PClient:
         """Callback khi Tracker báo hole punch thất bại."""
         print(f"[P2PClient {self.peer_id}] PUNCH_FAILED: {reason}")
 
-    def _on_relay_invite(self, msg: dict) -> None:
+    def _on_relay_invite(self, msg: dict, tracker: Optional[Tracker] = None) -> None:
+        """Nhận lời mời relay; vào relay trên chính tracker đã gửi lời mời."""
+        relay_host, relay_port = tracker or (self.tracker_host, self.tracker_port)
         session_id = msg.get("session_id")
         token = msg.get("join_token")
         info_hash = msg.get("info_hash")
@@ -350,7 +369,7 @@ class P2PClient:
                 with self._lock:
                     self._relay_pending_sockets.add(sock)
             try:
-                sock = join_relay(self.tracker_host, self.tracker_port,
+                sock = join_relay(relay_host, relay_port,
                                   self.peer_id, session_id, token, on_socket=remember)
                 with self._lock:
                     self._relay_pending_sockets.discard(sock)
@@ -358,7 +377,7 @@ class P2PClient:
                     sock.close()
                     return
                 print(f"[P2PClient {self.peer_id}] RELAY tới {msg.get('peer_id')} sẵn sàng")
-                self.node.serve_socket(sock, (self.tracker_host, self.tracker_port))
+                self.node.serve_socket(sock, (relay_host, relay_port), via_relay=True)
             except Exception as exc:
                 if not self._stopping.is_set():
                     print(f"[P2PClient {self.peer_id}] Không vào được relay: {exc}")
@@ -379,7 +398,7 @@ class P2PClient:
     def share_file(self, source_file: str, meta_output_path: str,
                    progress_cb: Optional[Callable[[str, int, int], None]] = None) -> str:
         """
-        Chia sẻ một file sẵn có lên mạng P2P và tự tạo ``.meta.json`` nếu chưa tồn tại.
+        Chia sẻ một file (hoặc cả thư mục) sẵn có lên mạng P2P và tự tạo ``.meta.json`` nếu chưa tồn tại.
 
         Khi vừa tạo mới ``.meta.json``, file nguồn đã được băm SHA-256 đầy đủ nên
         bỏ qua bước kiểm tra lặp lại; khi dùng lại ``.meta.json`` có sẵn vẫn xác minh
@@ -411,6 +430,9 @@ class P2PClient:
                 tracker_url=f"{self.tracker_host}:{self.tracker_port}",
                 on_progress=stage_cb("hash"),
             )
+            if len(self.trackers) > 1:
+                # Danh sách tracker nằm ngoài "info" nên không làm đổi info_hash.
+                meta["trackers"] = [format_tracker(t) for t in self.trackers]
             save_metainfo(meta, meta_output_path)
             print(f"[P2PClient] Đã tạo metadata: {os.path.basename(meta_output_path)}")
         else:
@@ -486,6 +508,11 @@ class P2PClient:
 
         os.makedirs(download_dir, exist_ok=True)
         download_path = os.path.join(download_dir, file_name)
+        is_folder = "files" in meta["info"]
+        if is_folder and os.path.isfile(download_path):
+            raise ValueError(f"Đã có một tệp tên '{file_name}' ở nơi lưu, không tạo được thư mục cùng tên.")
+        if not is_folder and os.path.isdir(download_path):
+            raise ValueError(f"Đã có một thư mục tên '{file_name}' ở nơi lưu.")
 
         pm = PieceManager(download_path, meta)
 
@@ -510,7 +537,38 @@ class P2PClient:
         print(f"[P2PClient] Đã khởi động tải ngầm: {file_name}")
         return info_hash
 
+    def add_trackers(self, trackers: List[Tracker]) -> List[Tracker]:
+        """
+        Thêm tracker dự phòng (bỏ trùng, tối đa ``MAX_TRACKERS`` kể cả tracker chính) và
+        mở kênh signal tới chúng ngay.
+
+        Returns:
+            Các tracker thực sự được thêm mới.
+        """
+        before = list(self.trackers)
+        self.trackers = merge_trackers(before, trackers)
+        added = [t for t in self.trackers if t not in before]
+        if added and self._signal_channel is not None:
+            self._signal_channel.ensure(added)
+        return added
+
+    def learn_trackers_from_meta(self, meta: Dict) -> List[Tracker]:
+        """Tự học tracker dự phòng từ danh sách ``trackers`` của một meta vừa mở để tải."""
+        added = self.add_trackers(trackers_listed_in_meta(meta))
+        if added:
+            print(f"[P2PClient {self.peer_id}] Đã thêm tracker dự phòng từ file meta: "
+                  f"{', '.join(format_tracker(t) for t in added)}")
+        return added
+
+    def _trackers_for(self, meta: Dict) -> List[Tracker]:
+        """Tracker dùng cho một file: tracker của máy này trước, rồi tracker ghi trong meta."""
+        return merge_trackers(self.trackers, trackers_from_meta(meta))
+
     def _new_engine(self, pm: PieceManager) -> TransferEngine:
+        trackers = self._trackers_for(pm.metainfo)
+        if self._signal_channel is not None:
+            # Peer chia sẻ file này có thể chỉ nối vào tracker ghi trong meta.
+            self._signal_channel.ensure(trackers)
         return TransferEngine(
             peer_id=self.peer_id,
             tracker_host=self.tracker_host,
@@ -524,6 +582,8 @@ class P2PClient:
             transport=self.transport,
             udp_transfer=self._udp_transfer,
             udp_parallel=self.udp_parallel,
+            trackers=trackers,
+            pex=self.node.pex_for(pm.metainfo["info_hash"]),
         )
 
     def _start_download_engine(self, info_hash: str) -> None:
@@ -640,37 +700,50 @@ class P2PClient:
             pass
 
         if delete_file and task["type"] == "Download" and not task["pm"].is_complete():
-            for path in (task["file_path"], task["file_path"] + ".progress.json"):
-                try:
-                    if os.path.exists(path):
-                        os.remove(path)
-                except OSError:
-                    pass
+            # Chỉ xóa đúng các tệp có trong meta (với thư mục: cả thư mục con đã rỗng).
+            task["pm"].delete_data()
+            progress_path = task["file_path"] + ".progress.json"
+            try:
+                if os.path.exists(progress_path):
+                    os.remove(progress_path)
+            except OSError:
+                pass
         print(f"[P2PClient] Đã gỡ: {task['name']}")
         return True
 
     # ── Xem trước trước khi tải
 
-    def query_peers(self, info_hash: str) -> Optional[List[Dict]]:
-        """Hỏi Tracker danh sách peer của một file. None nếu không liên lạc được Tracker."""
-        try:
-            with connect_tracker(self.tracker_host, self.tracker_port, timeout=4.0) as sock:
-                if not send_msg(sock, create_get_peers_msg(info_hash, self.peer_id)):
-                    return None
-                resp = recv_msg(sock)
-            if not isinstance(resp, dict) or resp.get("type") != MessageType.GET_PEERS_RESPONSE.value:
-                return None
-            return list(resp.get("peers") or [])
-        except Exception:
-            return None
+    def query_peers(self, info_hash: str, trackers: Optional[List[Tracker]] = None) -> Optional[List[Dict]]:
+        """
+        Hỏi các tracker danh sách peer của một file, gộp kết quả.
+        None nếu không liên lạc được tracker nào.
+        """
+        merged: Dict[str, Dict] = {}
+        answered = False
+        for host, port in trackers or self.trackers:
+            try:
+                with connect_tracker(host, port, timeout=4.0) as sock:
+                    if not send_msg(sock, create_get_peers_msg(info_hash, self.peer_id)):
+                        continue
+                    resp = recv_msg(sock)
+                if not isinstance(resp, dict) or resp.get("type") != MessageType.GET_PEERS_RESPONSE.value:
+                    continue
+                answered = True
+                for peer in resp.get("peers") or []:
+                    if isinstance(peer, dict) and peer.get("peer_id") not in merged:
+                        merged[peer.get("peer_id")] = peer
+            except Exception:
+                continue
+        return list(merged.values()) if answered else None
 
     def preview_meta(self, meta_file_path: str, download_dir: str) -> Dict:
         """Đọc file .meta.json và cho biết thông tin file, số peer đang có, tiến độ tải dở (nếu có)."""
         meta = load_metainfo(meta_file_path)
+        validate_metainfo(meta)  # Từ chối meta có đường dẫn nguy hiểm ngay ở bước xem trước.
         info = meta["info"]
         info_hash = meta["info_hash"]
 
-        peers = self.query_peers(info_hash)
+        peers = self.query_peers(info_hash, self._trackers_for(meta))
         target = os.path.join(download_dir, info["name"])
 
         resume_progress = None
@@ -695,7 +768,9 @@ class P2PClient:
             "file_size": info["file_size"],
             "piece_length": info["piece_length"],
             "num_pieces": len(info["pieces"]),
-            "tracker": meta.get("tracker", ""),
+            "is_folder": "files" in info,
+            "file_count": len(info["files"]) if "files" in info else 1,
+            "tracker": ", ".join(format_tracker(t) for t in self._trackers_for(meta)),
             "tracker_ok": peers is not None,
             "peer_count": len(peers) if peers is not None else 0,
             "seeder_count": sum(1 for p in (peers or []) if p.get("left", 1) == 0),
@@ -726,6 +801,14 @@ class P2PClient:
                 })
         return result
 
+    def tracker_status(self) -> List[Dict]:
+        """Trạng thái kênh signal tới từng tracker của máy này (cho giao diện)."""
+        hub = self._signal_channel
+        channels = hub.channels() if hub is not None else {}
+        return [{"tracker": format_tracker(t),
+                 "connected": bool(channels.get(t) and channels[t].is_connected)}
+                for t in self.trackers]
+
     def snapshot(self) -> Dict:
         """Ảnh chụp đầy đủ trạng thái client cho giao diện (chỉ đọc)."""
         with self._lock:
@@ -743,7 +826,7 @@ class P2PClient:
             else:
                 snap = {"download_rate": 0.0, "peers": [], "eta_seconds": None,
                         "blocked": False, "downloaded_bytes": 0,
-                        "path": None}
+                        "path": None, "encrypted": False}
             downloading = task["state"] == STATE_DOWNLOADING
             down_rate = snap["download_rate"] if downloading else 0.0
             total_down += down_rate
@@ -757,6 +840,8 @@ class P2PClient:
                 "file_path": task.get("file_path"),
                 "meta_path": task.get("meta_path"),
                 "file_size": pm.file_size,
+                "is_folder": pm.is_multi_file,
+                "file_count": pm.file_count,
                 "num_pieces": pm.num_pieces,
                 "have_pieces": pm.completed_pieces_count(),
                 "progress": round(pm.progress_percentage(), 1),
@@ -769,6 +854,8 @@ class P2PClient:
                 "upload_peers": self.node.snapshot_uploads(info_hash),
                 "blocked": snap.get("blocked", False),
                 "path": snap.get("path") if downloading else None,
+                # Chỉ True khi đã nhận dữ liệu thật qua kênh mã hóa trên đường hiện tại.
+                "encrypted": bool(snap.get("encrypted")) if downloading else False,
             })
 
         # Tracker được coi là "ok" nếu lần liên lạc gần nhất của bất kỳ engine nào thành công.
@@ -783,6 +870,7 @@ class P2PClient:
             "ip": self.my_ip,
             "port": self.listen_port,
             "tracker": f"{self.tracker_host}:{self.tracker_port}",
+            "trackers": self.tracker_status(),
             "tracker_ok": tracker_ok,
             "download_rate": total_down,
             "upload_rate": self.node.upload_meter.rate(),

@@ -1,4 +1,6 @@
-# Code lõi (tracker, peer, CLI) chỉ dùng thư viện chuẩn của Python.
+# Code lõi (tracker, peer, CLI) dùng thư viện chuẩn của Python, cộng thêm
+# cryptography để mã hóa kết nối peer–peer (X25519 + AES-256-GCM, protocol/secure.py).
+cryptography>=42.0
 # Các gói dưới đây chỉ cần cho app giao diện và đóng gói .exe.
 pywebview>=5.0
 pyinstaller>=6.0

@@ -44,6 +44,7 @@ class MessageType(str, Enum):
     UNCHOKE = "UNCHOKE"
     INTERESTED = "INTERESTED"
     NOT_INTERESTED = "NOT_INTERESTED"
+    PEX = "PEX"  # Trao đổi danh sách peer (Peer Exchange), hỏi–đáp trên kết nối riêng
 
 def recv_exact(sock, num_bytes: int) -> bytes:
     """
@@ -76,16 +77,80 @@ def enable_tcp_nodelay(sock: socket.socket) -> None:
         pass
 
 
+def encode_message_body(payload: Dict[str, Any]) -> bytes:
+    """
+    Đóng gói nội dung một thông điệp (chưa có 4 byte độ dài).
+
+    PIECE có ``data`` dạng bytes → ``[0x01][4B piece_index][raw bytes]``; các thông điệp
+    khác → JSON UTF-8. Dùng chung cho kênh bản rõ (``send_msg``) và kênh mã hóa
+    (``protocol/secure.py``) để hai kênh có cùng định dạng nội dung.
+
+    Raises:
+        ValueError: Nếu ``piece_index`` không hợp lệ hoặc nội dung vượt MAX_MESSAGE_BYTES.
+    """
+    if (
+        payload.get("type") == MessageType.PIECE.value
+        and isinstance(payload.get("data"), (bytes, bytearray))
+    ):
+        piece_index = payload.get("piece_index")
+        if (
+            not isinstance(piece_index, int)
+            or isinstance(piece_index, bool)
+            or not 0 <= piece_index <= 0xFFFFFFFF
+        ):
+            raise ValueError("piece_index phải là số nguyên 32-bit không âm")
+        data = payload["data"]
+        if 5 + len(data) > MAX_MESSAGE_BYTES:
+            raise ValueError("Message vượt giới hạn 2 MiB")
+        return _BINARY_PIECE_HEADER.pack(5 + len(data), BINARY_PIECE_TAG, piece_index)[4:] + bytes(data)
+    raw_json = json.dumps(payload).encode('utf-8')
+    if not 0 < len(raw_json) <= MAX_MESSAGE_BYTES:
+        raise ValueError("Message vượt giới hạn 2 MiB")
+    return raw_json
+
+
+def decode_message_body(raw: bytes) -> Dict[str, Any]:
+    """
+    Giải nội dung một thông điệp (đã bỏ 4 byte độ dài) thành từ điển.
+
+    Byte đầu là ``BINARY_PIECE_TAG`` → frame PIECE nhị phân (``data`` kiểu bytes);
+    còn lại là JSON UTF-8.
+
+    Raises:
+        ValueError: Nếu frame nhị phân quá ngắn hoặc JSON lỗi.
+    """
+    if not raw:
+        raise ValueError("Thông điệp rỗng")
+    if raw[0] == BINARY_PIECE_TAG:
+        # Frame nhị phân tối thiểu gồm 1 byte tag và 4 byte piece_index.
+        if len(raw) < 5:
+            raise ValueError("Frame PIECE nhị phân không hợp lệ")
+        piece_index = struct.unpack_from(">I", raw, 1)[0]
+        return {
+            "type": MessageType.PIECE.value,
+            "piece_index": piece_index,
+            "data": raw[5:],
+        }
+    try:
+        message = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("JSON không hợp lệ") from exc
+    if not isinstance(message, dict):
+        raise ValueError("Thông điệp JSON phải là object")
+    return message
+
+
 def send_msg(sock, payload: Dict[str, Any]) -> bool:
     """
     Gửi 1 thông điệp có Length-prefix framing 4 byte qua socket.
 
     Nếu là thông điệp PIECE với ``data`` dạng bytes/bytearray, hàm đóng gói nhị phân
     ``[4B len][0x01][4B piece_index][raw bytes]`` để tránh chi phí Base64; các thông
-    điệp còn lại được mã hóa JSON UTF-8 như cũ.
+    điệp còn lại được mã hóa JSON UTF-8 như cũ. Nếu ``sock`` là kênh mã hóa
+    (``SecureChannel``), kênh đó tự đóng gói, mã hóa và gửi.
 
     Args:
-        sock: Socket đích hỗ trợ ``sendall``.
+        sock: Socket đích hỗ trợ ``sendall``, hoặc ``SecureChannel``.
         payload: Từ điển chứa nội dung thông điệp.
 
     Returns:
@@ -94,6 +159,9 @@ def send_msg(sock, payload: Dict[str, Any]) -> bool:
     Raises:
         ValueError: Nếu ``piece_index`` không hợp lệ hoặc frame vượt quá MAX_MESSAGE_BYTES.
     """
+    # Kênh đã mã hóa (protocol/secure.py) tự đóng khung và mã hóa.
+    if getattr(type(sock), "IS_SECURE_CHANNEL", False):
+        return sock.send_msg(payload)
     if (
         payload.get("type") == MessageType.PIECE.value
         and isinstance(payload.get("data"), (bytes, bytearray))
@@ -116,9 +184,7 @@ def send_msg(sock, payload: Dict[str, Any]) -> bool:
             sock.sendall(data)
         return True
 
-    raw_json = json.dumps(payload).encode('utf-8')
-    if not 0 < len(raw_json) <= MAX_MESSAGE_BYTES:
-        raise ValueError("Message vượt giới hạn 2 MiB")
+    raw_json = encode_message_body(payload)
     sock.sendall(struct.pack(">I", len(raw_json)) + raw_json)
     return True
 
@@ -128,10 +194,11 @@ def recv_msg(sock) -> Dict[str, Any]:
     Nhận 1 thông điệp hoàn chỉnh từ socket theo Length-prefix framing 4 byte.
 
     Hỗ trợ đồng thời frame PIECE nhị phân (byte đầu là ``BINARY_PIECE_TAG``) và
-    thông điệp JSON UTF-8 truyền thống để tương thích ngược.
+    thông điệp JSON UTF-8 truyền thống để tương thích ngược. Nếu ``sock`` là kênh
+    mã hóa, kênh đó tự nhận và giải mã.
 
     Args:
-        sock: Socket nguồn hỗ trợ ``recv``.
+        sock: Socket nguồn hỗ trợ ``recv``, hoặc ``SecureChannel``.
 
     Returns:
         Từ điển thông điệp; với frame PIECE nhị phân, ``data`` có kiểu ``bytes``.
@@ -140,28 +207,13 @@ def recv_msg(sock) -> Dict[str, Any]:
         EOFError: Nếu socket đóng trước khi nhận đủ dữ liệu.
         ValueError: Nếu độ dài không hợp lệ, frame nhị phân quá ngắn hoặc JSON lỗi.
     """
+    if getattr(type(sock), "IS_SECURE_CHANNEL", False):
+        return sock.recv_msg()
     length_prefix = recv_exact(sock, 4)
     msg_len = struct.unpack(">I", length_prefix)[0]
     if not 0 < msg_len <= MAX_MESSAGE_BYTES:
         raise ValueError("Message vượt giới hạn 2 MiB")
-    raw = recv_exact(sock, msg_len)
-    if raw[0] == BINARY_PIECE_TAG:
-        # Frame nhị phân tối thiểu gồm 1 byte tag và 4 byte piece_index.
-        if len(raw) < 5:
-            raise ValueError("Frame PIECE nhị phân không hợp lệ")
-        piece_index = struct.unpack_from(">I", raw, 1)[0]
-        return {
-            "type": MessageType.PIECE.value,
-            "piece_index": piece_index,
-            "data": raw[5:],
-        }
-    try:
-        message = json.loads(raw.decode('utf-8'))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError("JSON không hợp lệ") from exc
-    if not isinstance(message, dict):
-        raise ValueError("Thông điệp JSON phải là object")
-    return message
+    return decode_message_body(recv_exact(sock, msg_len))
 
 # --- CAC HAM TAO MESSAGE MAU (BUILDERS) ---
 
@@ -203,12 +255,29 @@ def create_get_peers_msg(info_hash: str, peer_id: str) -> Dict[str, Any]:
         "peer_id": peer_id
     }
 
-def create_handshake_msg(info_hash: str, peer_id: str) -> Dict[str, Any]:
-    return {
+def create_handshake_msg(info_hash: str, peer_id: str, pubkey: str = "") -> Dict[str, Any]:
+    """pubkey: khóa công khai X25519 (base64) để hai peer thỏa thuận khóa mã hóa."""
+    msg = {
         "type": MessageType.HANDSHAKE.value,
         "info_hash": info_hash,
         "peer_id": peer_id
     }
+    if pubkey:
+        msg["pubkey"] = pubkey
+    return msg
+
+def create_pex_msg(peers: list, port: int = 0) -> Dict[str, Any]:
+    """
+    Thông điệp PEX: danh sách peer mình biết trong cùng swarm.
+
+    Args:
+        peers: các mục ``{peer_id, ip, port, udp_port, public_ip, left}``.
+        port: cổng TCP lắng nghe của bên gửi (0 nếu là thông điệp trả lời).
+    """
+    msg: Dict[str, Any] = {"type": MessageType.PEX.value, "peers": peers}
+    if port:
+        msg["port"] = port
+    return msg
 
 def create_bitfield_msg(bitfield: list) -> Dict[str, Any]:
     """

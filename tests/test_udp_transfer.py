@@ -12,11 +12,12 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from nat.udp_transfer import (
-    UDPTransfer, HEADER, MAGIC, DATA, ACK, SACK, CHUNK_SIZE, WINDOW, MAX_WINDOW,
+    UDPTransfer, HEADER, MAGIC, REQUEST, DATA, ACK, SACK, CHUNK_SIZE, WINDOW, MAX_WINDOW,
     _pack_sack, _unpack_sack,
 )
 from nat.stun_client import NATInfo, NATType, STUNClient
-from nat.hole_punch import HolePunchManager, UDPHolePuncher, ACK_PREFIX
+from nat.hole_punch import HolePunchManager, UDPHolePuncher, ACK_PREFIX, build_punch_packet
+from protocol.secure import UdpSession, new_keypair
 from peer.client import P2PClient
 from peer.transfer_engine import TransferEngine
 from storage.metainfo import create_metainfo, save_metainfo
@@ -37,6 +38,17 @@ class FakeSocket:
         self.sack_sent = 0
         self._sack_seen = 0
         self._dropped_completion = 0
+        # Bản sao khóa của bên nhận, chỉ để test đọc được gói SACK đã mã hóa;
+        # có cửa sổ chống phát lại riêng nên không ảnh hưởng gói thật.
+        self.spy = None
+
+    def _payload(self, data):
+        if self.spy is None:
+            return data[HEADER.size:]
+        try:
+            return self.spy.open(data[:HEADER.size], data[HEADER.size:])
+        except ValueError:
+            return b""
 
     def sendto(self, data, address):
         if address != self.remote.address:
@@ -60,7 +72,7 @@ class FakeSocket:
                 if self._sack_seen in self.drop_sack_indices:
                     self.drop_sack_indices.remove(self._sack_seen)
                     return len(data)
-                parsed = _unpack_sack(data[HEADER.size:])
+                parsed = _unpack_sack(self._payload(data))
                 if (self.drop_ack_once and parsed is not None
                         and self.completion_cum_ack is not None
                         and parsed[0] == self.completion_cum_ack):
@@ -80,12 +92,34 @@ class FakeManager:
         self._shared_socket = FakeSocket(address)
         self._shared_socket.manager = self
         self.on_data_packet = None
+        self.session = None
 
     def get_endpoint(self, _peer_id):
         return self.remote_address
 
     def has_endpoint(self, address):
         return address == self.remote_address
+
+    def get_session(self, address):
+        return self.session if address == self.remote_address else None
+
+
+def attach_sessions(a, b):
+    """Gắn khóa phiên UDP cho hai FakeManager như sau khi đục lỗ thành công."""
+    key_a, pub_a = new_keypair()
+    key_b, pub_b = new_keypair()
+    a.session = UdpSession(key_a, pub_b, "peer_b")
+    b.session = UdpSession(key_b, pub_a, "peer_a")
+    a._shared_socket.spy = UdpSession(key_b, pub_a)  # đọc gói a gửi cho b
+    b._shared_socket.spy = UdpSession(key_a, pub_b)  # đọc gói b gửi cho a
+
+
+def solo_session(manager):
+    """Gắn khóa phiên cho một FakeManager đứng một mình; trả về khóa mở được gói nó gửi."""
+    key_a, pub_a = new_keypair()
+    key_b, pub_b = new_keypair()
+    manager.session = UdpSession(key_a, pub_b, "peer_b")
+    return UdpSession(key_b, pub_a)
 
 
 class TestUDPTransfer(unittest.TestCase):
@@ -119,7 +153,7 @@ class TestUDPTransfer(unittest.TestCase):
         sock = SendSocket()
         inbox = queue.Queue()
         alternate = ("203.0.113.2", 40002)
-        inbox.put((ACK_PREFIX + b"peer_B", alternate))
+        inbox.put((build_punch_packet(ACK_PREFIX, "peer_B", new_keypair()[1]), alternate))
         puncher = UDPHolePuncher(6881, "peer_A", shared_socket=sock, incoming=inbox)
         success, _ = puncher.punch("203.0.113.2", 30001, "peer_B", 0.5,
                                    candidates=[{"ip": alternate[0], "port": alternate[1]}])
@@ -196,6 +230,7 @@ class TestUDPTransfer(unittest.TestCase):
             b = FakeManager(("127.0.0.1", 11002), ("127.0.0.1", 11001))
             a._shared_socket.remote = b._shared_socket
             b._shared_socket.remote = a._shared_socket
+            attach_sessions(a, b)
             b._shared_socket.drop_ack_once = True
             b._shared_socket.completion_cum_ack = math.ceil(len(data) / CHUNK_SIZE)
             upload = UDPTransfer(a, lambda key: seeder_pm if key == info_hash else None)
@@ -223,6 +258,8 @@ class TestUDPTransfer(unittest.TestCase):
             finally:
                 upload.close()
                 download.close()
+                seeder_pm.close()
+                leecher_pm.close()
 
     def test_four_piece_requests_overlap_and_verify_sha256(self):
         data = os.urandom(4 * 40_000)
@@ -245,6 +282,7 @@ class TestUDPTransfer(unittest.TestCase):
             b = FakeManager(("127.0.0.1", 11012), ("127.0.0.1", 11011))
             a._shared_socket.remote = b._shared_socket
             b._shared_socket.remote = a._shared_socket
+            attach_sessions(a, b)
             upload = UDPTransfer(a, lambda key: seeder_pm if key == info_hash else None,
                                  window=48)
             download = UDPTransfer(b, lambda _: None)
@@ -262,6 +300,8 @@ class TestUDPTransfer(unittest.TestCase):
             finally:
                 upload.close()
                 download.close()
+                seeder_pm.close()
+                leecher_pm.close()
 
     def test_upload_session_limit_stays_at_four(self):
         class AvailablePiece:
@@ -271,6 +311,7 @@ class TestUDPTransfer(unittest.TestCase):
                 return True
 
         manager = FakeManager(("127.0.0.1", 11021), ("127.0.0.1", 11022))
+        solo_session(manager)
         transfer = UDPTransfer(manager, lambda _hash: AvailablePiece())
         try:
             with patch("nat.udp_transfer.threading.Thread"):
@@ -311,6 +352,7 @@ class TestUDPTransfer(unittest.TestCase):
             b = FakeManager(("127.0.0.1", 11032), ("127.0.0.1", 11031))
             a._shared_socket.remote = b._shared_socket
             b._shared_socket.remote = a._shared_socket
+            attach_sessions(a, b)
             a._shared_socket.drop_once = False
             a._shared_socket.drop_data_seqs = {5, 25, 45, 65, 85, 105, 125, 145}
             b._shared_socket.drop_sack_indices = {2, 5}
@@ -335,6 +377,75 @@ class TestUDPTransfer(unittest.TestCase):
             finally:
                 upload.close()
                 download.close()
+                seeder_pm.close()
+
+    def test_packets_on_wire_are_encrypted_and_replay_is_dropped(self):
+        """Gói UDP không lộ info_hash và nội dung mảnh; REQUEST phát lại bị bỏ."""
+        data = os.urandom(5000)
+        info_hash = "ab" * 32
+        meta = {"info_hash": info_hash, "info": {
+            "name": "wire.bin", "file_size": len(data),
+            "piece_length": len(data), "pieces": [hashlib.sha256(data).hexdigest()],
+        }}
+        with tempfile.TemporaryDirectory() as folder:
+            source = os.path.join(folder, "source.bin")
+            with open(source, "wb") as handle:
+                handle.write(data)
+            seeder_pm = PieceManager(source, meta)
+            seeder_pm.verify_all_pieces()
+            a = FakeManager(("127.0.0.1", 11071), ("127.0.0.1", 11072))
+            b = FakeManager(("127.0.0.1", 11072), ("127.0.0.1", 11071))
+            a._shared_socket.remote = b._shared_socket
+            b._shared_socket.remote = a._shared_socket
+            a._shared_socket.drop_once = b._shared_socket.drop_once = False
+            attach_sessions(a, b)
+            wire = []
+            for sock in (a._shared_socket, b._shared_socket):
+                original = sock.sendto
+                sock.sendto = (lambda orig: lambda d, addr: (wire.append(d), orig(d, addr))[1])(original)
+            upload = UDPTransfer(a, lambda key: seeder_pm if key == info_hash else None)
+            download = UDPTransfer(b, lambda _: None)
+            try:
+                self.assertEqual(download.request_piece("seeder", info_hash, 0, len(data), 5), data)
+                captured = b"".join(wire)
+                self.assertNotIn(bytes.fromhex(info_hash), captured)  # REQUEST đã mã hóa
+                self.assertNotIn(data[:64], captured)                  # DATA đã mã hóa
+                deadline = time.monotonic() + 3
+                while upload._uploads and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                request = next(d for d in wire if HEADER.unpack_from(d)[1] == REQUEST)
+                sent_before = len(wire)
+                upload.handle_packet(request, b.address)  # kẻ tấn công phát lại REQUEST cũ
+                time.sleep(0.2)
+                self.assertEqual(len(wire), sent_before, "REQUEST phát lại không được gửi lại mảnh")
+            finally:
+                upload.close()
+                download.close()
+                seeder_pm.close()
+
+    def test_tampered_plaintext_or_unknown_packets_are_dropped(self):
+        """Gói bị sửa phần đầu, gói bản rõ kiểu cũ và gói từ địa chỉ chưa có khóa đều bị bỏ."""
+        a = FakeManager(("127.0.0.1", 11081), ("127.0.0.1", 11082))
+        b = FakeManager(("127.0.0.1", 11082), ("127.0.0.1", 11081))
+        a._shared_socket.remote = b._shared_socket
+        b._shared_socket.remote = a._shared_socket
+        attach_sessions(a, b)
+        requests = []
+        upload = UDPTransfer(a, lambda key: None)
+        upload._handle_request = lambda *args: requests.append(args)
+        try:
+            header = HEADER.pack(MAGIC, REQUEST, b"n" * 8, 0, 0)
+            good = header + b.session.seal(header, b"\xab" * 32)
+            tampered = bytearray(good)
+            tampered[14] ^= 1                                        # sửa số mảnh (AAD)
+            upload.handle_packet(bytes(tampered), b.address)
+            upload.handle_packet(header + b"\xab" * 32 + bytes(24), b.address)  # bản rõ kiểu cũ
+            upload.handle_packet(good, ("127.0.0.1", 9))             # địa chỉ chưa có khóa
+            self.assertEqual(requests, [])
+            upload.handle_packet(good, b.address)
+            self.assertEqual(len(requests), 1)
+        finally:
+            upload.close()
 
     def test_upload_limit_is_per_peer_up_to_total_cap(self):
         """Mỗi peer tối đa 4 phiên upload song song và tổng toàn cục không vượt 16."""
@@ -347,6 +458,9 @@ class TestUDPTransfer(unittest.TestCase):
         peers = [("127.0.0.1", 11042 + i) for i in range(5)]
         manager = FakeManager(("127.0.0.1", 11041), peers[0])
         manager.has_endpoint = lambda addr: addr in peers
+        solo_session(manager)
+        session = manager.session
+        manager.get_session = lambda addr: session if addr in peers else None
         transfer = UDPTransfer(manager, lambda _hash: AvailablePiece())
         try:
             with patch("nat.udp_transfer.threading.Thread"):
@@ -385,6 +499,7 @@ class TestUDPTransfer(unittest.TestCase):
             with state_lock:
                 active -= 1
             mgr.puncher.last_target_addr = (remote_ip, remote_udp_port)
+            mgr.puncher.last_peer_pubkey = new_keypair()[1]  # đục lỗ kèm khóa công khai
             return True, None
 
         with patch.object(mgr.puncher, "punch", side_effect=fake_punch):
@@ -462,6 +577,8 @@ class TestUDPTransfer(unittest.TestCase):
             self.assertTrue(engine._udp_session_cancel.is_set())
             self.assertEqual(failed.calls.count(0), 3)
             self.assertEqual(failed.active, 0)
+            pm.close()
+            engine.piece_manager.close()  # Windows không xóa được tệp đang mở
 
     def test_engine_stop_cancels_parallel_udp_requests(self):
         data = os.urandom(4 * 4096)
@@ -521,6 +638,7 @@ class TestUDPTransfer(unittest.TestCase):
                 json.dump({"info_hash": meta["info_hash"], "bitfield": [True]}, handle)
             engine._load_progress()
             self.assertFalse(pm.has_piece(0))
+            pm.close()  # Windows không xóa được thư mục tạm khi tệp còn mở
 
     def test_tracker_rejects_bad_candidate_list(self):
         valid = [{"ip": "192.168.1.2", "port": 6881, "type": "host"}]
@@ -631,6 +749,7 @@ class TestUDPTransfer(unittest.TestCase):
             pm.verify_all_pieces()
             addr = ("127.0.0.1", 11052)
             manager = FakeManager(("127.0.0.1", 11051), addr)
+            spy = solo_session(manager)
             acks = queue.Queue()
             received_chunks = {}
             forged_sent = threading.Event()
@@ -638,7 +757,7 @@ class TestUDPTransfer(unittest.TestCase):
             def record_sendto(packet, _destination):
                 magic, kind, _, _, seq = HEADER.unpack_from(packet)
                 if magic == MAGIC and kind == DATA:
-                    received_chunks[seq] = packet[HEADER.size:]
+                    received_chunks[seq] = spy.open(packet[:HEADER.size], packet[HEADER.size:])
                     if seq == total_packets - 1 and not forged_sent.is_set():
                         forged_sent.set()
                         acks.put((SACK, seq, (total_packets + 10, (0, 0, 0, 0))))
@@ -694,6 +813,7 @@ class TestUDPTransfer(unittest.TestCase):
             pm.verify_all_pieces()
             addr = ("127.0.0.1", 11062)
             manager = FakeManager(("127.0.0.1", 11061), addr)
+            spy = solo_session(manager)
             acks = queue.Queue()
             sent_seqs = []
             received_chunks = {}
@@ -705,7 +825,7 @@ class TestUDPTransfer(unittest.TestCase):
                 magic, kind, _, _, seq = HEADER.unpack_from(packet)
                 if magic == MAGIC and kind == DATA:
                     sent_seqs.append(seq)
-                    received_chunks[seq] = packet[HEADER.size:]
+                    received_chunks[seq] = spy.open(packet[:HEADER.size], packet[HEADER.size:])
                     if seq == 4 and not injected:
                         injected = True
                         # 5 SACK lặp báo đã nhận {1,2,3} nhưng thiếu gói 0, sau đó chốt đủ mảnh.

@@ -17,7 +17,9 @@ from typing import Any, Dict, List, Optional
 from app.config import AppConfig
 from app.log_buffer import LogBuffer
 from peer.client import P2PClient, STATE_PAUSED, check_tracker
-from storage.metainfo import load_metainfo
+from storage.metainfo import collect_files, load_metainfo, path_total_size
+from storage.safe_path import UnsafeMetaError
+from peer.tracker_pool import format_tracker, parse_tracker_list
 
 try:  # pywebview chỉ cần khi chạy app thật; test có thể import module này mà không cần nó.
     import webview
@@ -31,6 +33,15 @@ def _ok(**data) -> Dict[str, Any]:
 
 def _err(message: str) -> Dict[str, Any]:
     return {"ok": False, "error": message}
+
+
+def _backup_trackers(config) -> list:
+    """Danh sách tracker dự phòng trong cấu hình; mục sai định dạng thì bỏ qua cả danh sách."""
+    try:
+        return parse_tracker_list(config["backup_trackers"])
+    except ValueError as exc:
+        print(f"[App] Bỏ qua tracker dự phòng: {exc}")
+        return []
 
 
 class PeerApi:
@@ -52,6 +63,7 @@ class PeerApi:
             listen_port=config["listen_port"],
             tracker_host=config["tracker_host"],
             tracker_port=config["tracker_port"],
+            backup_trackers=_backup_trackers(config),
             regular_slots=config["regular_slots"],
             optimistic_slots=config["optimistic_slots"],
             choking_interval=float(config["choking_interval"]),
@@ -87,7 +99,8 @@ class PeerApi:
     def _tracker_watch_loop(self) -> None:
         """Kiểm tra Tracker định kỳ để thanh trạng thái luôn đúng, kể cả khi chưa có file nào."""
         while not self._closing:
-            self._tracker_ok = check_tracker(self._client.tracker_host, self._client.tracker_port)
+            # "Ổn" khi ít nhất một tracker (chính hoặc dự phòng) trả lời.
+            self._tracker_ok = any(check_tracker(host, port) for host, port in self._client.trackers)
             for _ in range(100):
                 if self._closing:
                     return
@@ -178,20 +191,31 @@ class PeerApi:
     def share(self, path: str) -> Dict[str, Any]:
         if self._start_error:
             return _err(self._start_error)
-        if not path or not os.path.isfile(path):
-            return _err("Không tìm thấy file. Chọn lại file cần chia sẻ.")
-        if os.path.getsize(path) == 0:
+        if not path or not os.path.exists(path):
+            return _err("Không tìm thấy file hoặc thư mục. Chọn lại.")
+        path = os.path.normpath(path)
+        name = os.path.basename(path)
+        if os.path.isdir(path):
+            if not name:
+                return _err("Không chia sẻ được cả ổ đĩa. Hãy chọn một thư mục.")
+            if path_total_size(path) == 0:
+                return _err("Thư mục không có dữ liệu để chia sẻ.")
+        elif os.path.getsize(path) == 0:
             return _err("File rỗng, không có gì để chia sẻ.")
         os.makedirs(self._cfg["meta_dir"], exist_ok=True)
-        meta_path = os.path.join(self._cfg["meta_dir"], os.path.basename(path) + ".meta.json")
+        meta_path = os.path.join(self._cfg["meta_dir"], name + ".meta.json")
         job_id = self._start_share_job(path, meta_path)
         return _ok(job_id=job_id)
 
     def _start_share_job(self, path: str, meta_path: str) -> str:
         job_id = str(next(self._job_ids))
+        is_folder = os.path.isdir(path)
+        entries = collect_files(path) if is_folder else None
         job = {
-            "id": job_id, "path": os.path.abspath(path), "name": os.path.basename(path),
-            "size": os.path.getsize(path), "meta_path": meta_path,
+            "id": job_id, "path": os.path.abspath(path), "name": os.path.basename(os.path.normpath(path)),
+            "size": sum(e[1] for e in entries) if is_folder else os.path.getsize(path),
+            "is_folder": is_folder, "file_count": len(entries) if is_folder else 1,
+            "meta_path": meta_path,
             "stage": "hash", "done": 0, "total": 0,
             "state": "running", "error": None, "info_hash": None, "finished_at": 0.0,
         }
@@ -214,13 +238,19 @@ class PeerApi:
             if os.path.exists(meta_path):
                 try:
                     old = load_metainfo(meta_path)
-                    if old["info"]["file_size"] != os.path.getsize(path):
+                    if (old["info"]["file_size"] != path_total_size(path)
+                            or ("files" in old["info"]) != os.path.isdir(path)):
                         os.remove(meta_path)
                 except Exception:
                     os.remove(meta_path)
+            had_meta = os.path.exists(meta_path)
             try:
                 info_hash = self._client.share_file(path, meta_path, progress_cb=progress)
+            except UnsafeMetaError as e:
+                raise ValueError(f"Có tên tệp không dùng được trên mọi máy: {e}") from e
             except ValueError:
+                if not had_meta:
+                    raise
                 # Metadata cũ cùng kích thước nhưng nội dung khác → băm lại một lần.
                 os.remove(meta_path)
                 info_hash = self._client.share_file(path, meta_path, progress_cb=progress)
@@ -240,6 +270,8 @@ class PeerApi:
             return _err("Không tìm thấy file .meta.json.")
         try:
             info = self._client.preview_meta(meta_path, download_dir or self._cfg["download_dir"])
+        except UnsafeMetaError as e:
+            return _err(f"File .meta.json không an toàn, đã từ chối: {e}")
         except (ValueError, KeyError, TypeError):
             return _err("File này không phải .meta.json hợp lệ.")
         except OSError as e:
@@ -254,7 +286,21 @@ class PeerApi:
             info_hash = self._client.download_file(meta_path, target_dir)
         except Exception as e:
             return _err(f"Không bắt đầu tải được: {e}")
+        self._learn_trackers(meta_path)
         return _ok(info_hash=info_hash)
+
+    def _learn_trackers(self, meta_path: str) -> None:
+        """
+        Tự thêm tracker dự phòng ghi trong meta vào Cài đặt, để những file mình chia sẻ
+        sau này cũng mang đủ danh sách. Lỗi ở đây không ảnh hưởng tới việc tải.
+        """
+        try:
+            added = self._client.learn_trackers_from_meta(load_metainfo(meta_path))
+            if added:
+                backups = [format_tracker(t) for t in self._client.trackers[1:]]
+                self._cfg.update({"backup_trackers": ", ".join(backups)})
+        except Exception as exc:
+            print(f"[App] Không lưu được tracker dự phòng học từ meta: {exc}")
 
     # ── Điều khiển nhiệm vụ ───────────────────────────────────────────── #
 
