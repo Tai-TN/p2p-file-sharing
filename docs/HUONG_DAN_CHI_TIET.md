@@ -246,3 +246,10 @@ sequenceDiagram
   - **Fast Retransmit**: gửi lại ngay `cum_ack` khi SACK xác nhận `>= 3` gói sau lỗ, cooldown lặp lại `max(0.05, srtt or 0.05)`.
   - **AIMD `cwnd` & pacing**: bắt đầu từ `min(16, window)` tăng tới `window`; khi mất gói giảm `× 0.7` (sàn `8`), tối đa 1 lần giảm mỗi RTT. Pacing nhẹ theo chùm tối đa 4 gói, quét timeout mỗi `20 ms`.
 - **Quản lý hole punching (`HolePunchManager`)**: Cache kết quả phân giải DNS STUN trong `_keepalive_loop` và tách riêng `_punch_lock` để không giữ `_socket_lock` suốt 5 giây chạy `punch()`.
+
+---
+
+## SƠ ĐỒ TRỰC QUAN HÓA KIẾN TRÚC & CODEBASE
+
+- **Sơ đồ kiến trúc tổng thể (Archify)**: [architecture.html](architecture.html) — sơ đồ tương tác kèm trích dẫn mã nguồn, ranh giới tiến trình và luồng fallback 3 tầng (`Direct TCP` → `UDP Hole Punch` → `TCP Relay`).
+- **Bản đồ mặt bằng codebase (Floorplan)**: [floorplan.html](floorplan.html) — bản đồ tương tác 61 file mã nguồn, quan hệ import/RPC, 3 luồng xử lý chính và tour hướng dẫn (mở trực tiếp bằng trình duyệt).
