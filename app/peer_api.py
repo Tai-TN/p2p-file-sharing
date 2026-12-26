@@ -38,6 +38,15 @@ def _err(message: str) -> Dict[str, Any]:
     return {"ok": False, "error": message}
 
 
+def _path_key(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _is_deleted(path: str) -> bool:
+    """File đã bị xóa hay chuyển đi. Mất cả thư mục chứa (ổ USB chưa cắm) thì chưa tính là xóa."""
+    return not os.path.exists(path) and os.path.isdir(os.path.dirname(os.path.abspath(path)))
+
+
 def _backup_trackers(config) -> list:
     """Danh sách tracker dự phòng trong cấu hình; mục sai định dạng thì bỏ qua cả danh sách."""
     try:
@@ -59,6 +68,10 @@ class PeerApi:
         self._start_error: Optional[str] = None
         self._tracker_ok: Optional[bool] = None
         self._last_saved_tasks = ""
+        # Mục của lần mở trước chưa khôi phục được; vẫn ghi lại vào tasks.json để không bị mất.
+        self._unrestored: List[Dict[str, Any]] = [
+            t for t in (config.load_tasks() if config["auto_resume"] else [])
+            if all(t.get(k) and isinstance(t[k], str) for k in ("meta_path", "file_path"))]
         self._closing = False
         self._nat_checking = False
 
@@ -123,23 +136,42 @@ class PeerApi:
                 time.sleep(0.1)
 
     def _restore_tasks(self) -> None:
-        for task in self._cfg.load_tasks():
+        with self._lock:
+            saved = list(self._unrestored)
+        for task in saved:
+            meta_path, file_path = task["meta_path"], task["file_path"]
+            is_share = task.get("type") == "Share"
             try:
-                meta_path = task.get("meta_path", "")
-                file_path = task.get("file_path", "")
-                if not (os.path.exists(meta_path) and file_path):
-                    continue
-                if task.get("type") == "Share":
-                    if os.path.exists(file_path):
-                        self._start_share_job(file_path, meta_path)
+                if _is_deleted(meta_path) or (is_share and _is_deleted(file_path)):
+                    self._forget_unrestored(file_path)
+                elif not os.path.exists(meta_path) or (is_share and not os.path.exists(file_path)):
+                    print(f"[App] Chưa mở được '{file_path}', giữ lại cho lần mở sau")
+                elif is_share:
+                    self._start_share_job(file_path, meta_path)  # Xong thì _run_share_job tự gỡ
                 else:
                     self._client.download_file(meta_path, os.path.dirname(file_path),
                                                start_paused=bool(task.get("paused")))
+                    self._forget_unrestored(file_path)
             except Exception as e:
-                print(f"[App] Lỗi khôi phục '{task.get('file_path')}': {e}")
+                print(f"[App] Lỗi khôi phục '{file_path}': {e}")
+                self._forget_unrestored(file_path, error=e)
+
+    def _forget_unrestored(self, path: str, error: Optional[Exception] = None) -> None:
+        """Mục đã khôi phục hoặc hỏng hẳn. Lỗi mạng, lỗi ổ đĩa (OSError) thì giữ để lần sau thử lại."""
+        if isinstance(error, OSError):
+            return
+        with self._lock:
+            self._unrestored = [t for t in self._unrestored
+                                if _path_key(t["file_path"]) != _path_key(path)]
 
     def _persist_tasks(self) -> None:
         """Ghi danh sách nhiệm vụ ra tasks.json (chỉ ghi khi có thay đổi)."""
+        # Đọc phần đang chờ trước snapshot: mục vừa chuyển sang chạy sẽ có ở ít nhất một bên.
+        with self._lock:
+            waiting = [{"type": "Share", "meta_path": job["meta_path"],
+                        "file_path": job["path"], "paused": False}
+                       for job in self._jobs.values() if job["state"] == "running"]
+            waiting += self._unrestored
         tasks = []
         for t in self._client.snapshot()["tasks"]:
             tasks.append({
@@ -148,11 +180,12 @@ class PeerApi:
                 "file_path": t["file_path"],
                 "paused": t["state"] == STATE_PAUSED,
             })
-        with self._lock:
-            for job in self._jobs.values():  # Lượt chia sẻ chưa xong cũng cần nhớ
-                if job["state"] == "running":
-                    tasks.append({"type": "Share", "meta_path": job["meta_path"],
-                                  "file_path": job["path"], "paused": False})
+        listed = {_path_key(t["file_path"]) for t in tasks}
+        for t in waiting:
+            key = _path_key(t["file_path"])
+            if key not in listed:
+                listed.add(key)
+                tasks.append(t)
         encoded = json.dumps(tasks, sort_keys=True)
         if encoded != self._last_saved_tasks:
             self._cfg.save_tasks(tasks)
@@ -270,10 +303,12 @@ class PeerApi:
                 # Metadata cũ cùng kích thước nhưng nội dung khác → băm lại một lần.
                 os.remove(meta_path)
                 info_hash = self._client.share_file(path, meta_path, progress_cb=progress)
+            self._forget_unrestored(path)
             with self._lock:
                 job.update(state="done", info_hash=info_hash, finished_at=time.time())
         except Exception as e:
             print(f"[App] Lỗi chia sẻ {os.path.basename(path)}: {e}")
+            self._forget_unrestored(path, error=e)
             with self._lock:
                 job.update(state="error", error=str(e), finished_at=time.time())
 
