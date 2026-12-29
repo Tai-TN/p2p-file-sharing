@@ -36,7 +36,7 @@ Tài liệu này giải thích chi tiết kiến trúc hệ thống, danh sách 
 
 ## PHẦN 1: GIAO THỨC MẠNG & FRAMING PROTOCOL (`protocol/messages.py`)
 
-File: [protocol/messages.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-sharing/protocol/messages.py)
+File: [protocol/messages.py](../protocol/messages.py)
 
 ### 1.1. Các hàm xử lý Socket Framing
 
@@ -114,7 +114,7 @@ Mặc định dữ liệu giữa hai peer được mã hóa bằng X25519 + AES-
 
 ### 4.1. Thuật toán chọn mảnh Rarest-First (`peer/selection.py`)
 
-File: [peer/selection.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-sharing/peer/selection.py)
+File: [peer/selection.py](../peer/selection.py)
 
 #### 🔹 `choose_next_piece(missing_pieces: List[int], peer_bitfields: Dict[str, List[bool]], strategy: str = "rarest_first") -> Optional[int]`
 - **Mục đích**: Quyết định mảnh (`piece_index`) nào nên được tải tiếp theo từ danh sách các mảnh còn thiếu `missing_pieces`.
@@ -136,7 +136,7 @@ File: [peer/selection.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-sharing/
 
 ### 4.2. Class `PeerNode` (`peer/peer_node.py`)
 
-File: [peer/peer_node.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-sharing/peer/peer_node.py)
+File: [peer/peer_node.py](../peer/peer_node.py)
 
 Nút Peer đóng vai trò làm Server lắng nghe để phục vụ cho các Peer khác kết nối tới xin mảnh file (Seeding).
 
@@ -168,7 +168,7 @@ Nút Peer đóng vai trò làm Server lắng nghe để phục vụ cho các Pee
 
 ### 4.3. Class `TransferEngine` (`peer/transfer_engine.py`)
 
-File: [peer/transfer_engine.py](file:///home/taitn/Study/Năm 3/PBL4/p2p-file-sharing/peer/transfer_engine.py)
+File: [peer/transfer_engine.py](../peer/transfer_engine.py)
 
 Động cơ đa luồng chịu trách nhiệm hỏi Tracker, mở kết nối P2P tới các máy khác và tải song song các mảnh file.
 
@@ -299,10 +299,3 @@ Giao diện chạy qua `pywebview`, nối JavaScript với Python qua hai lớp 
 - **Nối số liệu từ `tracker/stats.py`**: `TrackerApi.get_state()` giữ nguyên `state` (tương thích ngược) và bổ sung `stats = collect_stats(self._server)`.
 - **Tổng quan & Biểu đồ Relay**: Hiển thị số kênh **Signal Channel** đang nối, **Phiên Relay** (`active / max`), **Tốc độ Relay** và **Tổng dữ liệu Relay**, kèm biểu đồ băng thông Relay trực tiếp (tái sử dụng `SpeedChart` ở chế độ đơn tuyến `{ single: true }`) và bảng **Phiên Relay đang chạy**.
 - **Bảng Peer mở rộng**: Ghép `stats.peers` theo `peer_id` vào bảng Peer của từng swarm để hiển thị `Public IP` (kèm LAN), loại `NAT`, trạng thái `Signal Channel` và dung lượng/tốc độ `Relay` theo từng peer; khi chưa có swarm nào vẫn hiển thị danh sách peer đang nối Signal Channel.
-
----
-
-## SƠ ĐỒ TRỰC QUAN HÓA KIẾN TRÚC & CODEBASE
-
-- **Sơ đồ kiến trúc tổng thể (Archify)**: [architecture.html](architecture.html) — sơ đồ tương tác kèm trích dẫn mã nguồn, ranh giới tiến trình và luồng fallback 3 tầng (`Direct TCP` → `UDP Hole Punch` → `TCP Relay`).
-- **Bản đồ mặt bằng codebase (Floorplan)**: [floorplan.html](floorplan.html) — bản đồ tương tác 61 file mã nguồn, quan hệ import/RPC, 3 luồng xử lý chính và tour hướng dẫn (mở trực tiếp bằng trình duyệt).
