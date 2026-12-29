@@ -509,6 +509,21 @@ class ManySeedersDirectTcpTests(ManySeedersTests):
         return super().used("DIRECT_TCP", peer_id)
 
 
+class LeechersTogetherTests(AutoModeTestCase):
+    direct_tcp = True
+
+    def test_machines_joining_together_take_pieces_from_each_other(self):
+        seeder = self.client("seeder", upload_limit=32 * PIECE)
+        leechers = [self.client(name, upload_limit=32 * PIECE) for name in ("one", "two")]
+        self.share(seeder)
+        for leecher in leechers:
+            leecher.download_file(self.meta, os.path.join(self.folder, leecher.peer_id))
+        one, two = (leecher._tasks[self.info_hash] for leecher in leechers)
+        self.assertTrue(wait_until(lambda: one["pm"].is_complete() and two["pm"].is_complete(), 10.0))
+        self.assertGreater(one["engine"]._received_from("two"), 0)
+        self.assertGreater(two["engine"]._received_from("one"), 0)
+
+
 class ClaimPieceTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -536,6 +551,11 @@ class ClaimPieceTests(unittest.TestCase):
             self.engine._claim_piece([True] * 4, set())
         self.assertIsNone(self.engine._claim_piece([True] * 4, {0, 1}))  # còn mảnh đang chờ: không tải trùng
         self.assertIn(self.engine._claim_piece([True] * 4, set()), range(4))
+
+    def test_no_duplicate_while_another_piece_is_still_free(self):
+        only_first = [True, False, False, False]
+        self.assertEqual(self.engine._claim_piece(only_first, set()), 0)
+        self.assertIsNone(self.engine._claim_piece(only_first, set()))
 
     def test_network_change_ends_the_udp_session_at_once(self):
         waiting = threading.Event()

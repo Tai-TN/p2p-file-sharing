@@ -1,6 +1,7 @@
 import os
 import json
 import random
+import select
 import time
 import socket
 import base64
@@ -46,6 +47,7 @@ class TransferEngine:
     PUNCH_SLOW_INTERVAL = 60.0  # Khoảng cách đục lỗ lại tới một peer sau 3 lần hỏng liên tiếp
     UDP_SILENCE_LIMIT = 5.0  # UDP im lặng lâu hơn mức này thì relay tới peer đó chạy lại
     DIRECT_TCP_PROBE_TIMEOUT = 2.0
+    HAVE_WAIT = 5.0  # Peer đang tải dở mà chưa có mảnh mình cần: chờ nó báo HAVE tối đa ngần này
     TCP_PIPELINE_DEPTH = 4
     PEX_CONNECT_TIMEOUT = 2.0   # Giây; kết nối riêng để hỏi PEX nên ngắn, không chặn ANNOUNCE lâu
     _PRIVATE_LAN_NETWORKS = (
@@ -656,8 +658,9 @@ class TransferEngine:
             piece_index = next((i for i in self._ranked_pieces if bitfield[i] and not owned[i]
                                 and i not in self.in_flight_pieces), None)
             if piece_index is None and not held:
-                stuck = [i for i in self._ranked_pieces if bitfield[i] and not owned[i]]
-                piece_index = random.choice(stuck) if stuck else None
+                missing = [i for i in self._ranked_pieces if not owned[i]]
+                if self.in_flight_pieces.issuperset(missing):  # Mảnh nào cũng có phiên nhận: đoạn cuối thật
+                    piece_index = random.choice([i for i in missing if bitfield[i]] or [None])
             if piece_index is not None:
                 self.in_flight_pieces.add(piece_index)
             return piece_index
@@ -717,12 +720,14 @@ class TransferEngine:
                     "bitfield": connection.bitfield, "ip": ip, "port": port,
                     "bad_data_count": 0, "path": path,
                 }
+                self._rank_again_at = 0.0  # Thêm một peer thì độ hiếm đổi: xếp lại ngay
             connection.send_interested()
             connection.set_timeout(15.0)
             print(f"[TransferEngine {self.peer_id}] Đường {path} tới {peer_id} sẵn sàng")
 
             target_depth = self.TCP_PIPELINE_DEPTH
             choke_deadline = time.monotonic() + 20.0
+            have_deadline = time.monotonic() + self.HAVE_WAIT
 
             while self.is_running:
                 while self.is_running and len(pending) < target_depth:
@@ -731,9 +736,15 @@ class TransferEngine:
                     next_piece = None if yielding else self._claim_piece(
                         connection.bitfield, {index for index, _ in pending})
                     if next_piece is None:
-                        if not pending:
+                        if pending:
+                            break
+                        if (path != "DIRECT_TCP" or all(connection.bitfield)
+                                or self.piece_manager.is_complete() or time.monotonic() >= have_deadline):
                             return self.piece_manager.is_complete()
-                        break
+                        # Peer nối thẳng còn đang tải dở: giữ kết nối, chờ nó báo có mảnh mới.
+                        if select.select([sock], [], [], 0.5)[0] and not connection.receive():
+                            return False
+                        continue
                     chosen = selector.select_peer([(peer_id, {})], self._piece_size(next_piece))
                     if chosen is None:
                         self._release_pieces([next_piece])
@@ -792,6 +803,7 @@ class TransferEngine:
 
                 pending.popleft()
                 self._release_pieces([expected_piece_idx])
+                have_deadline = time.monotonic() + self.HAVE_WAIT
                 self._set_path(path)
                 elapsed = max(time.perf_counter() - started, 1e-6)
                 selector.record_success(peer_id, len(data), elapsed)
@@ -1162,7 +1174,8 @@ class TransferEngine:
                 peers = self._discover_peers()
                 if peers:
                     self._update_peer_connections(peers)
-                time.sleep(2.0)
+                if not self.connected_peers:
+                    time.sleep(2.0)
                 continue
 
             if not missing:
