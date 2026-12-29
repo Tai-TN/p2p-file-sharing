@@ -54,15 +54,15 @@ class AppConfigTest(unittest.TestCase):
         cfg.save_tasks(tasks)
         self.assertEqual(cfg.load_tasks(), tasks)
 
-    def test_default_tracker_host_is_current_vps(self):
+    def test_default_tracker_host_is_this_machine(self):
         cfg = AppConfig(self.tmp)
-        self.assertEqual(cfg["tracker_host"], "54.206.125.121")
+        self.assertEqual(cfg["tracker_host"], "127.0.0.1")
 
-        # Cấu hình cũ lưu IP 32.236.238.77 tự chuyển sang IP mới; IP tùy chọn của người dùng giữ nguyên.
-        with open(os.path.join(self.tmp, "config.json"), "w", encoding="utf-8") as f:
-            json.dump({"tracker_host": "32.236.238.77"}, f)
-        migrated = AppConfig(self.tmp)
-        self.assertEqual(migrated["tracker_host"], "54.206.125.121")
+        # Cấu hình lưu IP các VPS đã xóa tự chuyển về mặc định; IP tùy chọn của người dùng giữ nguyên.
+        for old_host in ("32.236.238.77", "54.206.125.121"):
+            with open(os.path.join(self.tmp, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"tracker_host": old_host}, f)
+            self.assertEqual(AppConfig(self.tmp)["tracker_host"], "127.0.0.1")
 
         with open(os.path.join(self.tmp, "config.json"), "w", encoding="utf-8") as f:
             json.dump({"tracker_host": "192.168.1.99"}, f)

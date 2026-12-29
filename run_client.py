@@ -2,7 +2,7 @@
 run_client.py — P2P Client (Seeder + Leecher)
 
 Cách chạy:
-    python run_client.py                        # tracker VPS mặc định, cổng 6881
+    python run_client.py                        # tracker trên cùng máy, cổng 6881
     python run_client.py 6882                   # cổng tùy chọn
     python run_client.py 6881 192.168.1.10      # qua mạng LAN
     python run_client.py 6881 203.0.113.10 --transport auto  # tracker/relay trên VPS
@@ -48,8 +48,8 @@ def parse_args(argv=None):
     """
     parser = argparse.ArgumentParser(description="P2P client chia sẻ file")
     parser.add_argument("listen_port", nargs="?", type=int, default=6881)
-    parser.add_argument("tracker_host", nargs="?", default="54.206.125.121",
-                        help="Địa chỉ Tracker/Relay (IPv4 hoặc host:port trên VPS)")
+    parser.add_argument("tracker_host", nargs="?", default="127.0.0.1",
+                        help="Địa chỉ Tracker/Relay (IPv4 hoặc host:port), mặc định: 127.0.0.1")
     parser.add_argument(
         "--tracker-port",
         type=int,

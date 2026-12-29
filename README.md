@@ -50,7 +50,7 @@ pip install -r requirements.txt
 python run_app.py
 ```
 
-1. Mở **Cài đặt**, nhập địa chỉ tracker rồi bấm **Kiểm tra**. Địa chỉ điền sẵn là tracker của nhóm và có thể không còn hoạt động.
+1. Chạy tracker trên một máy mà mọi người đều kết nối được: `python run_tracker.py`. Trong **Cài đặt** của ứng dụng, nhập địa chỉ máy đó rồi bấm **Kiểm tra**. Địa chỉ điền sẵn `127.0.0.1` chỉ dùng được khi tracker chạy trên cùng máy.
 2. Để chia sẻ, kéo file hoặc thư mục vào **Chia sẻ file**, rồi gửi file `.meta.json` cho người cần tải. Giữ ứng dụng mở trong lúc họ tải.
 3. Để tải, chọn file `.meta.json` nhận được trong **Tải file**.
 
